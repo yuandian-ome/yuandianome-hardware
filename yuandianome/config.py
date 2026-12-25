@@ -54,6 +54,13 @@ DEFAULT_HEARTBEAT_SETTINGS = {
     "firmware": "",
     "status_path": "/yuandianome/state/heartbeat-status.json",
 }
+DEFAULT_LIVE_PUSH_SETTINGS = {
+    "url": "", "secret": "", "device_sn": "",
+    "rtsp_url": "rtsp://127.0.0.1/live/0", "ffmpeg": "ffmpeg",
+    "transport": "tcp", "timeout_s": 15.0, "stop_grace_s": 5.0,
+    "verify_tls": True, "chunk_bytes": 16384,
+    "status_path": "/yuandianome/state/live-push-status.json",
+}
 
 
 @dataclass
@@ -84,6 +91,7 @@ def default_plugin_entries() -> list[PluginEntry]:
         PluginEntry("microphone_alsa", True, dict(DEFAULT_MICROPHONE_SETTINGS)),
         PluginEntry("upload_http", False, dict(DEFAULT_UPLOAD_SETTINGS)),
         PluginEntry("heartbeat_http", False, dict(DEFAULT_HEARTBEAT_SETTINGS)),
+        PluginEntry("live_push_http", False, dict(DEFAULT_LIVE_PUSH_SETTINGS)),
         PluginEntry("speaker_alsa", False, dict(DEFAULT_SPEAKER_SETTINGS)),
     ]
 

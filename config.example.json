@@ -53,7 +53,7 @@
         "max_attempts": 5,
         "retry_base_s": 2.0,
         "retry_max_s": 60.0,
-        "method": "PUT",
+        "method": "POST",
         "content_type": "video/mp4",
         "verify_tls": true,
         "queue_path": "/yuandianome/state/upload-queue.json",
@@ -65,18 +65,35 @@
       "enabled": false,
       "settings": {
         "url": "",
-        "device_sn": "",
         "secret": "",
         "tenant_id": "1",
         "interval_s": 30.0,
         "timeout_s": 5.0,
         "retry_base_s": 2.0,
         "retry_max_s": 60.0,
+        "device_sn": "",
         "power": "wall_usb",
         "zone": "cold_front",
         "interface": "wlan0",
         "firmware": "",
         "status_path": "/yuandianome/state/heartbeat-status.json"
+      }
+    },
+    {
+      "id": "live_push_http",
+      "enabled": false,
+      "settings": {
+        "url": "",
+        "secret": "",
+        "device_sn": "",
+        "rtsp_url": "rtsp://127.0.0.1/live/0",
+        "ffmpeg": "ffmpeg",
+        "transport": "tcp",
+        "timeout_s": 15.0,
+        "stop_grace_s": 5.0,
+        "verify_tls": true,
+        "chunk_bytes": 16384,
+        "status_path": "/yuandianome/state/live-push-status.json"
       }
     },
     {

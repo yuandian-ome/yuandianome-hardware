@@ -13,6 +13,7 @@ Luckfox Pico Ultra W（RV1106）上的冰箱门事件录制设备端代码：**V
 - 摄像头/麦克风**常驻 4 秒滚动预录**，覆盖开门瞬间的第一件物品
 - 本地录像保存、按 4 GiB 配额清理最旧录像
 - 开门会话完成后通过 `upload_http` 插件以 HTTP chunked 流式上传 MP4，失败队列化重试
+- 开门期间由 `live_push_http` 持续推 H.265 MPEG-TS 到云端，关门停止并按时长 30 天清理
 - WiFi SoftAP 配网、STA 自动回连、失败自动回退 AP
 - 基于**板载硬件序列号**的设备身份心跳、WiFi 信号 RSSI 上报
 - 设备解绑后自动清 WiFi 回到配网热点（仅在明确释放信号下）
@@ -37,7 +38,7 @@ Luckfox Pico Ultra W（RV1106）上的冰箱门事件录制设备端代码：**V
 2. **门状态机**：当前 5 个有效样本中位数 > `baseline + 60 mm` 持续 0.6 s → 开门；回升到 `baseline + 30 mm` 以内持续 1.2 s → 关门。
 3. **滚动预录**：服务运行时摄像头通过 FFmpeg 将最近约 4 秒视频写入 `/dev/shm/yuandianome-video-ring`，麦克风同步保留最近约 4 秒 PCM。
 4. **录制与保存**：触发开门后继续写 `video.ts` / `audio.pcm`；关门后停止麦克风与摄像头，裁掉音频预热段，转 AAC 并封装 MP4，`ffprobe` 校验后原子保存到 `/yuandianome/records/YYYY-MM-DD/`，同名 JSON 记录会话元数据。超过 `max_record_s`（默认 180 秒）的异常长开门会自动收尾。
-5. **事件插件**：会话保存后发出 `session.saved`；启用的 `upload_http` 把 MP4 放入持久化队列并后台上传。`heartbeat_http` 独立每 30 秒上报设备心跳与 WiFi 信号。
+5. **事件插件**：会话保存后发出 `session.saved`；启用的 `upload_http` 把 MP4 放入持久化队列并后台上传。启用的 `live_push_http` 则在 `door.opened` 到 `door.closed` 之间另起一条 FFmpeg（stream copy）把 MPEG-TS 实时传到云端。`heartbeat_http` 独立每 30 秒上报设备心跳与 WiFi 信号。
 6. **存储配额**：默认 4 GiB，超限删除最旧录像。
 
 事件流：`door.opened` → `session.started` → `door.closed` → `session.saved` / `session.failed`，另有 `service.started` / `service.stopped`。详见 [插件架构](docs/plugin-architecture.md)。
@@ -72,7 +73,8 @@ yuandianome-hardware/
 │     ├─ distance_vl53l1x.py / camera_rtsp.py / microphone_alsa.py
 │     ├─ speaker_alsa.py     可选喇叭事件插件（默认关闭）
 │     ├─ upload_http.py      会话保存后的 MP4 上传
-│     └─ heartbeat_http.py   在线心跳 + RSSI + 在线状态/解绑联动
+│     ├─ heartbeat_http.py   在线心跳 + RSSI + 在线状态/解绑联动
+│     └─ live_push_http.py   开门期间实时 MPEG-TS 推流（每条开门会话一个切片）
 ├─ deploy/
 │  ├─ S99yuandianome        录像服务 init 脚本
 │  └─ S99zwifimgr           WiFi 配网服务 init 脚本
@@ -84,6 +86,7 @@ yuandianome-hardware/
    ├─ plugin-architecture.md 插件契约、能力槽、事件
    ├─ wifi-setup.md          配网/联网说明
    ├─ upload.md              视频上传协议
+   ├─ live-streaming.md      开门实时流推送、云端目录与 30 天保留
    ├─ backend-heartbeat.md   心跳协议、身份与解绑处理
    ├─ latency-analysis.md    时延优化与实测
    ├─ rkipc-gop-tuning.md    rkipc GOP 设置与实测
@@ -140,10 +143,11 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 ## 配置
 
 - 完整字段见 [config.example.json](config.example.json)：`plugins`、`door`、`finalize`、`storage`、`runtime`。
-- 默认 `distance_vl53l1x` / `camera_rtsp` / `microphone_alsa` 启用；`upload_http` / `heartbeat_http` / `speaker_alsa` 默认关闭，需要填写部署地址/密钥后启用。
+- 默认 `distance_vl53l1x` / `camera_rtsp` / `microphone_alsa` 启用；`upload_http` / `heartbeat_http` / `live_push_http` / `speaker_alsa` 默认关闭，需要填写部署地址/密钥后启用。
 - 所有 `/yuandianome/...` 默认路径、I²C 地址、音视频参数、阈值都有默认并可在 `config.json` 覆盖；没有把设备 ID、服务器 IP、secret 写死在代码里。
 - `upload_http.settings.url` 填视频服务上传地址（示例：`http://<video-host>:3000/api/videos/stream`，`method: "PUT"`，`Content-Type: video/mp4`）。config 示例按该流式接口填 `PUT`；插件代码默认 `POST`。
 - `heartbeat_http.settings.url` 填后端设备事件接口（示例：`http://<backend-host>:48080/app-api/ome/device/events`），`secret` 为部署注入的 `X-Ome-Device-Secret`，`tenant_id` 按后端配置。`device_sn` **留空**即可，插件自动读取硬件序列号；如需临时覆盖可填，但不要写 device ID。`firmware` 留空时自动用 `yuandianome.__version__`。
+- `live_push_http.settings.url` 填云端实时流入口（生产为 `https://yuandianome.top/video/api/live/stream`），`secret` 与 `heartbeat_http` 的设备 ingest secret 相同；`device_sn` 留空自动读 SN。`timeout_s`、`stop_grace_s`、`verify_tls`、`status_path` 可选，默认值见 `config.example.json`。
 - 真实配置请只在板端 `/yuandianome/config.json` 保存；不要提交到本仓库。
 
 ## WiFi 配网
@@ -193,6 +197,12 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 - 队列持久化于 `/yuandianome/state/upload-queue.json`，失败按指数退避重试；最多尝试次数可配置。
 - 本仓库只负责上传；服务端的存储、回放或 `ome_media_asset` 入库由对应后台/视频服务实现。详见 [上传文档](docs/upload.md)。
 
+## 开门实时流
+
+- 仅在 `door.opened → door.closed` 的开门会话中由 `live_push_http` 推流；`session.failed` 也收尾。开门时启动第二条 FFmpeg 读取 `rtsp://127.0.0.1/live/0`，`-c:v copy` 输出 MPEG-TS（H.265、仅视频）走 HTTPS chunked PUT；不阻塞距离采样，也不影响原 MP4 与预录。
+- 一次开门会话对应一个云端 `.ts` 切片（默认最长 180 秒），云端目录 `/opt/yuandianome/live/<SN>/<YYYY-MM-DD>/<sessionId>.ts`，保留 30 天；不做小程序实时播放。
+- 板端状态 `/yuandianome/state/live-push-status.json`（`idle/streaming/ok/failed/cancelled`）；日志搜索 `live_push_http`。实时流失败不回放，原有 `upload_http` 最终 MP4 上传独立保留。完整接口/验证见 [实时流文档](docs/live-streaming.md)。
+
 ## 状态与日志
 
 - `/yuandianome/state/status.json` — 当前门/录制/会话状态
@@ -200,6 +210,7 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 - `/yuandianome/state/heartbeat-status.json` — 心跳状态、设备 SN、`was_bound`
 - `/yuandianome/state/heartbeat-bound.json` — 是否曾经绑定成功（解绑自动回 AP 的防误触发）
 - `/yuandianome/state/upload-queue.json` / `upload-status.json`
+- `/yuandianome/state/live-push-status.json` — 最近一次开门实时流状态
 - `/yuandianome/logs/service.log` — 录制/心跳/上传日志；`/yuandianome/logs/wifi.log` — 配网日志
 
 ## 测试
@@ -209,7 +220,7 @@ cd yuandianome-hardware
 python3 -m unittest discover -s tests
 ```
 
-覆盖门状态机、标定、插件加载、会话、预录、上传 HTTP、心跳（含未绑定 SN 不误 reset）、SN 身份与 WiFi 配网状态机。
+覆盖门状态机、标定、插件加载、会话、预录、上传 HTTP、开门实时推流、心跳（含未绑定 SN 不误 reset）、SN 身份与 WiFi 配网状态机。
 
 板端调试/时延复现可用 `tools/measure_latency.py`（运行前先停止 `S99yuandianome`）。
 
@@ -219,6 +230,7 @@ python3 -m unittest discover -s tests
 - [硬件插件架构与事件](docs/plugin-architecture.md)
 - [WiFi 配网与联网](docs/wifi-setup.md)
 - [门事件 MP4 上传](docs/upload.md)
+- [开门实时流推送与云端录制](docs/live-streaming.md)
 - [在线心跳与设备身份](docs/backend-heartbeat.md)
 - [开门录像启动时延分析](docs/latency-analysis.md)
 - [rkipc GOP 设置与实测](docs/rkipc-gop-tuning.md)
