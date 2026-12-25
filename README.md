@@ -148,8 +148,8 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 
 ## WiFi 配网
 
-- 无已保存 WiFi（或连接失败）时，`wifi_provision` 启动**开放配网热点**：SSID **`Ome-<wlan0 MAC 后6位大写>`**（如 `Ome-EFBFB0`），**无密码**；同时保留门户 `http://192.168.4.1/`。
-- 新版小程序扫描 `Ome-` / `YuanDianOme-` 前缀的 AP，连接设备热点后调用 `POST /api/wifi`（`{ssid,password,sn}`）；设备返回 `{"code":0,"data":{"sn":"<硬件序列号>"}}`，随后手机切回家庭 WiFi。兼容旧浏览器门户的 `GET /api/status`、`GET /api/scan`、`POST /api/connect`（`{ssid,password,hidden}`）。
+- 无已保存 WiFi（或连接失败）时，`wifi_provision` 启动**开放配网热点**：SSID **`YuanDianOme-<wlan0 MAC 后4位大写>`**（如 `YuanDianOme-BFB0`），**无密码**；同时保留门户 `http://192.168.4.1/`。
+- 新版小程序扫描 `YuanDianOme-` 前缀的 AP（兼容识别旧 `Ome-` 热点），连接设备热点后调用 `POST /api/wifi`（`{ssid,password,sn}`）；设备返回 `{"code":0,"data":{"sn":"<硬件序列号>"}}`，随后手机切回家庭 WiFi。兼容旧浏览器门户的 `GET /api/status`、`GET /api/scan`、`POST /api/connect`（`{ssid,password,hidden}`）。
 - **Captive Portal 自动重定向已关闭**：iOS/Android 的系统联网探测会得到成功响应，手机连上板载热点后不会自动弹系统登录页。用手机浏览器手动打开 `http://192.168.4.1/`，或用配套小程序“新设备配网”。
 - 连接成功只在 WPA 关联并拿到 DHCP 后才持久化凭据到 `/yuandianome/wifi/saved.conf`；失败约 22 秒后回退 AP；运行中断线约 90 秒后回退 AP。
 - `wifi_provision reset` 删除已保存 WiFi 凭据并重启 WiFi 管理器即可回到 AP。

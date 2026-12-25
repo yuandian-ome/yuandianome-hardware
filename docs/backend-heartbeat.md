@@ -63,7 +63,7 @@
 2. 心跳查不到 bound 设备时，若命中该 SN 的释放记录，回 `1020001005`；否则回通用的 `1020001000`。
 3. 板端收到 `1020001005` 且 `was_bound=true` 时：
    - `python3 -m yuandianome.wifi_provision reset`（清 saved.conf 等 WiFi 凭据）
-   - `/etc/init.d/S99zwifimgr restart`（重启 WiFi 管理器，进入 `Ome-<MAC后6位>` 开放配网 AP）
+   - `/etc/init.d/S99zwifimgr restart`（重启 WiFi 管理器，进入 `YuanDianOme-<MAC后4位>` 开放配网 AP）
 4. 同一 SN 重新添加设备后清除释放记录；重新绑定成功并有一次心跳，`was_bound` 恢复 true。
 
 防误触发：`heartbeat-bound.json` 持久化 `was_bound`（曾成功绑定）。首次配网完成但还没在 App

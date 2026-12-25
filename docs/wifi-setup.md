@@ -7,18 +7,18 @@
 ## 热点与配网流程
 
 1. 板子通电，等待约 30–45 秒（首次没有保存凭据时约 10 秒）。手机 WiFi 列表出现
-   **`Ome-`** 前缀的开放热点，名称为 `Ome-<wlan0 MAC 后6位大写>`，例如 `Ome-EFBFB0`；
+   **`YuanDianOme-`** 前缀的开放热点，名称为 `YuanDianOme-<wlan0 MAC 后4位大写>`，例如 `YuanDianOme-BFB0`；
    **无密码**。
-2. 在新版小程序里进入“新设备配网”，扫描会匹配 `Ome-` / `YuanDianOme-` 前缀；
+2. 在新版小程序里进入“新设备配网”，扫描会匹配 `YuanDianOme-` 前缀（兼容旧 `Ome-` 热点）；
    连接设备热点后，手机切换到 `http://192.168.4.1`。
-   - 也可以手动：手机 WiFi 里连上 `Ome-...`，再用浏览器打开 `http://192.168.4.1/`
+   - 也可以手动：手机 WiFi 里连上 `YuanDianOme-...`，再用浏览器打开 `http://192.168.4.1/`
 3. 在配网页面输入家里的 2.4 GHz WiFi 名称与密码并提交。新小程序调用：
 
    ```http
    POST http://192.168.4.1/api/wifi
    Content-Type: application/json
 
-   {"ssid":"Home-2.4G","password":"********","sn":"Ome-EFBFB0"}
+   {"ssid":"Home-2.4G","password":"********","sn":"YuanDianOme-BFB0"}
    ```
 
    设备成功收到后立即返回：
@@ -84,7 +84,7 @@ PYTHONPATH=/yuandianome/app python3 -m yuandianome.wifi_provision reset
 ## 解绑自动回 AP
 
 设备被明确释放后，服务端心跳接口返回 `1020001005`；心跳插件在确认 `was_bound=true` 时
-自动执行上述 reset + `S99zwifimgr restart`，回到新的 `Ome-<MAC后6位>` 开放 AP 供再次绑定。
+自动执行上述 reset + `S99zwifimgr restart`，回到新的 `YuanDianOme-<MAC后4位>` 开放 AP 供再次绑定。
 清库/回滚/租户不一致返回通用 `1020001000`，不会清 WiFi。协议细节见
 [心跳文档](backend-heartbeat.md)。
 

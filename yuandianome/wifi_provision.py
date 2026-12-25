@@ -98,7 +98,8 @@ def make_wpa_supplicant_config(ssid: str, password: str, hidden: bool = False) -
 
 
 def make_hostapd_config(interface: str, ssid: str, password: str) -> str:
-    # The mini-program scans for Ome-* APs and connects without a password.
+    # The mini-program scans for YuanDianOme-* (and legacy Ome-*) APs and
+    # connects without a password.
     lines = [
         "interface=" + interface,
         "driver=nl80211",
@@ -144,13 +145,13 @@ def make_dnsmasq_config(interface: str, gateway: str) -> str:
 def make_ap_credentials(mac: str) -> tuple[str, str]:
     """Return the open provisioning AP name expected by the mini-program.
 
-    The client scans for AP names beginning with ``Ome-`` (case-insensitive)
-    and connects with an empty password.  Include the last 6 hex digits of
-    the WiFi MAC so nearby devices can be told apart.
+    The default brand prefix is ``YuanDianOme-`` (the client also keeps
+    accepting legacy ``Ome-`` AP names, case-insensitively).  Include the
+    last 4 hex digits of the WiFi MAC so nearby devices can be told apart.
     """
     compact = re.sub(r"[^0-9a-fA-F]", "", mac or "")
-    suffix = compact[-6:].upper() if len(compact) >= 6 else "000000"
-    return "Ome-" + suffix, ""
+    suffix = compact[-4:].upper() if len(compact) >= 4 else "0000"
+    return "YuanDianOme-" + suffix, ""
 
 
 def parse_iw_scan(text: str) -> list[dict]:
