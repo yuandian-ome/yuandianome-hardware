@@ -147,7 +147,7 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 - 所有 `/yuandianome/...` 默认路径、I²C 地址、音视频参数、阈值都有默认并可在 `config.json` 覆盖；没有把设备 ID、服务器 IP、secret 写死在代码里。
 - `upload_http.settings.url` 填视频服务上传地址（示例：`http://<video-host>:3000/api/videos/stream`，`method: "PUT"`，`Content-Type: video/mp4`）。config 示例按该流式接口填 `PUT`；插件代码默认 `POST`。
 - `heartbeat_http.settings.url` 填后端设备事件接口（示例：`http://<backend-host>:48080/app-api/ome/device/events`），`secret` 为部署注入的 `X-Ome-Device-Secret`，`tenant_id` 按后端配置。`device_sn` **留空**即可，插件自动读取硬件序列号；如需临时覆盖可填，但不要写 device ID。`firmware` 留空时自动用 `yuandianome.__version__`。
-- `live_push_http.settings.url` 填云端实时流入口（生产为 `https://yuandianome.top/video/api/live/stream`），`secret` 与 `heartbeat_http` 的设备 ingest secret 相同；`device_sn` 留空自动读 SN。`timeout_s`、`stop_grace_s`、`verify_tls`、`status_path` 可选，默认值见 `config.example.json`。
+- `live_push_http.settings.url` 填云端实时流入口（生产为 `https://yuandianome.top/video/api/live/stream`），`secret` 与 `heartbeat_http` 的设备 ingest secret 相同；`device_sn` 留空自动读 SN。`timeout_s`、`stop_grace_s`、`verify_tls`、`max_buffered_bytes`、`status_path` 可选，默认值见 `config.example.json`。
 - 真实配置请只在板端 `/yuandianome/config.json` 保存；不要提交到本仓库。
 
 ## WiFi 配网
@@ -200,6 +200,7 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 ## 开门实时流
 
 - 仅在 `door.opened → door.closed` 的开门会话中由 `live_push_http` 推流；`session.failed` 也收尾。开门时启动第二条 FFmpeg 读取 `rtsp://127.0.0.1/live/0`，`-c:v copy` 输出 MPEG-TS（H.265、仅视频）走 HTTPS chunked PUT；不阻塞距离采样，也不影响原 MP4 与预录。
+- **先启动 FFmpeg，再建立 TLS 连接**：连接期间的早期 MPEG-TS 放在默认 8 MiB 的有界内存队列里，连接好后补发（即使门已经关），避免 1–2 秒短开门因握手慢而丢流；`max_buffered_bytes` 可调。超过队列或握手失败时按失败记录，原 MP4 上传不受影响。
 - 一次开门会话对应一个云端 `.ts` 切片（默认最长 180 秒），云端目录 `/opt/yuandianome/live/<SN>/<YYYY-MM-DD>/<sessionId>.ts`，保留 30 天；不做小程序实时播放。
 - 板端状态 `/yuandianome/state/live-push-status.json`（`idle/streaming/ok/failed/cancelled`）；日志搜索 `live_push_http`。实时流失败不回放，原有 `upload_http` 最终 MP4 上传独立保留。完整接口/验证见 [实时流文档](docs/live-streaming.md)。
 

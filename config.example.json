@@ -93,7 +93,8 @@
         "stop_grace_s": 5.0,
         "verify_tls": true,
         "chunk_bytes": 16384,
-        "status_path": "/yuandianome/state/live-push-status.json"
+        "status_path": "/yuandianome/state/live-push-status.json",
+        "max_buffered_bytes": 8388608
       }
     },
     {

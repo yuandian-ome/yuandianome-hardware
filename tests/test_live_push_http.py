@@ -171,6 +171,27 @@ class LivePushHttpPluginTests(unittest.TestCase):
         self.assertTrue(self.server.put_done.wait(5))
         self.assertTrue(self.wait_until(lambda: not self.plugin._sessions))
 
+    def test_short_door_session_survives_a_slow_connection_handshake(self):
+        original_open = self.plugin._open_connection
+
+        def delayed_open():
+            time.sleep(0.4)
+            return original_open()
+
+        self.plugin._open_connection = delayed_open
+        self.plugin.startup()
+        self.plugin.on_event(Event(DOOR_OPENED, time.monotonic(), {"session_id": "short-session"}))
+        # Close before the delayed connection is established.  Capture must have
+        # started immediately and its first chunks must be flushed after connect.
+        time.sleep(0.15)
+        self.plugin.on_event(Event(DOOR_CLOSED, time.monotonic(), {"session_id": "short-session"}))
+        self.assertTrue(self.server.put_done.wait(5), "short session was not uploaded")
+        self.assertTrue(self.wait_until(lambda: not self.plugin._sessions))
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertGreater(len(self.server.requests[0]["body"]), 188)
+        status = json.loads(Path(self.plugin.status_path).read_text(encoding="utf-8"))
+        self.assertEqual(status["last_result"], "ok", status.get("last_error"))
+
     def test_no_stream_when_not_configured(self):
         p = LivePushHttpPlugin({"url": "", "secret": "", "device_sn": "testsn",
                                 "status_path": str(self.tmpdir / "status.json")})

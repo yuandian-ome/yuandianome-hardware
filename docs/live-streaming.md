@@ -69,7 +69,9 @@ Body: 持续到达的 MPEG-TS 字节流
 
 - 事件：`door.opened` 时启动一个 daemon 线程（不阻塞距离采样）；`door.closed` 或
   `session.failed` 时通知停止。线程在本地 `rkipc` 拉流（第二条只读 RTSP 连接，和常驻
-  预录互不影响）→ 分块 HTTPS PUT → 结束后读取 201。
+  预录互不影响）→ 分块 HTTPS PUT → 结束后读取 201。**FFmpeg 在事件线程里先启动，不等 TLS
+  连接完成**；读取线程把连接建立期间产生的 MPEG-TS 放进最多 8 MiB 的有界内存队列，
+  连接好后先补发队列内容。这样即使一次开门只有一两秒、TLS 握手稍慢，已抓到的开头也不会丢。
 - 请求地址是 `https://yuandianome.top/video/api/live/stream`；`deviceSn` 默认从板载
   SN 自动读取（`read_board_serial()`），`sessionId` 用主会话 `session_id`。
 - 认证头 `X-Ome-Device-Secret` 与 `heartbeat_http.settings.secret` 相同；不要写进仓库。
@@ -99,6 +101,7 @@ Body: 持续到达的 MPEG-TS 字节流
     "stop_grace_s": 5.0,
     "verify_tls": true,
     "chunk_bytes": 16384,
+    "max_buffered_bytes": 8388608,
     "status_path": "/yuandianome/state/live-push-status.json"
   }
 }
@@ -110,7 +113,8 @@ Body: 持续到达的 MPEG-TS 字节流
 ## 验证（2026-12-25）
 
 - 新增 Python 单测 `tests/test_live_push_http.py`：插件自动发现且默认关闭、开门事件建立
-  分块上传、关门事件结尾 HTTP 201、状态字段、`session.failed` 停止、未配置不发流。
+  分块上传、关门事件结尾 HTTP 201、状态字段、`session.failed` 停止、未配置不发流，
+  以及“连接握手 0.4 s、开门 0.15 s 就关闭仍成功上传”的短会话回归。
 - 新增 Node 单测 `tests/test_live_ingest.js`：HTTP 201、文件字节落盘、同名重试幂等、
   401/415/400、断线清理 `.part` 后可重试、31 天文件的清理。
 - 板端真实编码流通路：在板端用同一插件配置单独发起一个 **模拟会话**
@@ -122,8 +126,18 @@ Body: 持续到达的 MPEG-TS 字节流
   测试文件没有留在云端。
 - 主服务 `S99yuandianome` 已用新代码重启，日志出现
   `live_push_http: ready device_sn=be9045c51a6fdca2 ...`，状态文件为 `idle`。
-- **未做/待确认**：尚未在实际物理开门事件中观察一次（本次用板端同一插件/事件接口模拟了
-  开门到关门）；没有在小程序实时观看，也没有改小程序实时播放；原 `upload_http`
-  关门 MP4 的云端实际上传/后端回看关联仍按 `docs/upload.md` 的待验证项。
-- 实际开门后在云端用 `ls -lh /opt/yuandianome/live/<SN>/<日期>/` 与板端
+- **真实开门第一次失败及修复**：2026-12-25 23:22:59 首次真实门事件
+  `20261225-232259-924`（开门约 1.80 秒）时，实时流报
+  `door closed before stream started`，云端 `/opt/yuandianome/live/` 没有生成文件。
+  原因是旧实现先等 `HTTPSConnection.connect()` 完成才启动 FFmpeg，WiFi 上 TLS 握手/连接
+  慢于约 1.8 秒的开门窗口。已改成 **先启动 FFmpeg、用 8 MiB 有界队列缓存连接期间的
+  MPEG-TS、连接后补发（即使门已经关）**，并部署到板端/重启服务。之后在板端用同一插件
+  重新模拟一次 1.0 秒短开门，返回 HTTP 201、138,180 字节，`last_result=ok`；该测试文件
+  已删除。**修正后的下一次真实物理开门仍需再确认一次。**
+- 同一个真实门事件里，原有的 `upload_http` 已成功上传关门最终 MP4：`3,507,253` 字节，
+  云端 `/video/api/videos` 中已有 `yuandianome_20261225-232259-924.mp4`（23:23:07）。
+  该 MP4 在独立回看服务里；`ome_media_asset` 仍为 0，所以小程序后端回看列表的关联仍是
+  另一项待验证工作（见 `docs/upload.md`）。
+- **未做/待确认**：没有在小程序实时观看，也没有改小程序实时播放；实时流修正后的物理
+  开门还需下一次确认。云端用 `ls -lh /opt/yuandianome/live/<SN>/<日期>/` 与板端
   `/yuandianome/state/live-push-status.json` 可确认。

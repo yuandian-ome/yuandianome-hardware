@@ -21,7 +21,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import signal
+import socket
 import ssl
 import subprocess
 import threading
@@ -57,6 +59,7 @@ class LivePushHttpPlugin(Plugin):
         self.stop_grace_s = max(0.5, float(s.get("stop_grace_s", 5.0)))
         self.verify_tls = bool(s.get("verify_tls", True))
         self.chunk_bytes = max(1024, int(s.get("chunk_bytes", 16384)))
+        self.max_buffered_bytes = max(self.chunk_bytes, int(s.get("max_buffered_bytes", 8 * 1024 * 1024)))
         self.status_path = Path(s.get("status_path", "/yuandianome/state/live-push-status.json"))
 
         self._lock = threading.RLock()
@@ -225,13 +228,59 @@ class LivePushHttpPlugin(Plugin):
         return http.client.HTTPConnection(parts.hostname, parts.port, timeout=self.timeout_s)
 
     def _push_session(self, session_id: str, stop: threading.Event) -> dict:
-        conn = self._open_connection()
+        conn = None
         proc = None
         stderr_tail: deque[str] = deque(maxlen=8)
+        chunks: queue.Queue = queue.Queue(
+            maxsize=max(1, self.max_buffered_bytes // self.chunk_bytes))
+        cancel = threading.Event()
+        reader_state = {"error": None, "ended_early": False}
+
+        def _reader() -> None:
+            try:
+                while True:
+                    chunk = proc.stdout.read(self.chunk_bytes)
+                    if not chunk:
+                        if not stop.is_set():
+                            reader_state["ended_early"] = True
+                        break
+                    while not cancel.is_set():
+                        try:
+                            chunks.put(chunk, timeout=0.2)
+                            break
+                        except queue.Full:
+                            pass
+                    else:
+                        return
+            except Exception as exc:  # surfaced on the upload thread below
+                reader_state["error"] = exc
+            finally:
+                while not cancel.is_set():
+                    try:
+                        chunks.put(None, timeout=0.2)
+                        break
+                    except queue.Full:
+                        pass
+
         try:
+            # Start capture before connecting.  A TLS handshake can take over a
+            # second on this WiFi link; the bounded queue keeps the first frames
+            # of a short open-door session while the connection is established.
+            proc = subprocess.Popen(self._build_command(), stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+            threading.Thread(target=self._watch_ffmpeg, args=(proc, stop),
+                             name="live-push-watch", daemon=True).start()
+            threading.Thread(target=self._drain_stderr, args=(proc, stderr_tail),
+                             name="live-push-stderr", daemon=True).start()
+            reader_thread = threading.Thread(target=_reader, name="live-push-reader", daemon=True)
+            reader_thread.start()
+
+            conn = self._open_connection()
             conn.connect()
-            if stop.is_set():
-                raise LivePushError("door closed before stream started")
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except (AttributeError, OSError):
+                pass
             conn.putrequest("PUT", self._target(session_id), skip_accept_encoding=True)
             conn.putheader("User-Agent", "yuandianome/%s live-push" % __version__)
             conn.putheader("Content-Type", "video/mp2t")
@@ -239,17 +288,11 @@ class LivePushHttpPlugin(Plugin):
             conn.putheader("X-Ome-Device-Secret", self.secret)
             conn.putheader("Connection", "close")
             conn.endheaders()
-            proc = subprocess.Popen(self._build_command(), stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE)
-            threading.Thread(target=self._watch_ffmpeg, args=(proc, stop),
-                             name="live-push-watch", daemon=True).start()
-            threading.Thread(target=self._drain_stderr, args=(proc, stderr_tail),
-                             name="live-push-stderr", daemon=True).start()
 
             bytes_sent = 0
             while True:
-                chunk = proc.stdout.read(self.chunk_bytes)
-                if not chunk:
+                chunk = chunks.get()
+                if chunk is None:
                     break
                 try:
                     conn.send(b"%x\r\n" % len(chunk))
@@ -260,6 +303,11 @@ class LivePushHttpPlugin(Plugin):
                                         (bytes_sent, type(exc).__name__, exc)) from exc
                 bytes_sent += len(chunk)
 
+            reader_thread.join(timeout=1.0)
+            if reader_state["error"] is not None:
+                raise LivePushError("video reader failed after %d bytes: %s: %s" %
+                                    (bytes_sent, type(reader_state["error"]).__name__,
+                                     reader_state["error"]))
             try:
                 returncode = proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
@@ -268,7 +316,7 @@ class LivePushHttpPlugin(Plugin):
             if bytes_sent == 0:
                 raise LivePushError("FFmpeg produced no video bytes (rc=%s): %s" %
                                     (returncode, " | ".join(stderr_tail)))
-            if not stop.is_set():
+            if reader_state["ended_early"]:
                 raise LivePushError("FFmpeg ended before the door closed (rc=%s): %s" %
                                     (returncode, " | ".join(stderr_tail)))
             conn.send(b"0\r\n\r\n")
@@ -292,6 +340,7 @@ class LivePushHttpPlugin(Plugin):
             raise LivePushError("%s: %s%s" % (type(exc).__name__, exc,
                                                (" | " + detail) if detail else "")) from exc
         finally:
+            cancel.set()
             if proc is not None and proc.poll() is None:
                 self._ask_ffmpeg_stop(proc)
                 try:
@@ -310,10 +359,11 @@ class LivePushHttpPlugin(Plugin):
                         proc.stderr.close()
                 except OSError:
                     pass
-            try:
-                conn.close()
-            except OSError:
-                pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
     def _run_session(self, session_id: str, stop: threading.Event) -> None:
         started_epoch = time.time()

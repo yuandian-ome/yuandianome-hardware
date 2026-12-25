@@ -58,7 +58,7 @@ DEFAULT_LIVE_PUSH_SETTINGS = {
     "url": "", "secret": "", "device_sn": "",
     "rtsp_url": "rtsp://127.0.0.1/live/0", "ffmpeg": "ffmpeg",
     "transport": "tcp", "timeout_s": 15.0, "stop_grace_s": 5.0,
-    "verify_tls": True, "chunk_bytes": 16384,
+    "verify_tls": True, "chunk_bytes": 16384, "max_buffered_bytes": 8388608,
     "status_path": "/yuandianome/state/live-push-status.json",
 }
 
