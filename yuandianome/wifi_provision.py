@@ -145,13 +145,12 @@ def make_dnsmasq_config(interface: str, gateway: str) -> str:
 def make_ap_credentials(mac: str) -> tuple[str, str]:
     """Return the open provisioning AP name expected by the mini-program.
 
-    The default brand prefix is ``YuanDianOme-`` (the client also keeps
-    accepting legacy ``Ome-`` AP names, case-insensitively).  Include the
-    last 4 hex digits of the WiFi MAC so nearby devices can be told apart.
+    The name is fixed so the iOS mini-program can call ``wx.connectWifi``
+    without guessing a per-device suffix (iOS cannot enumerate nearby APs
+    inside the mini-program).  The client also keeps accepting legacy
+    ``Ome-`` AP names, case-insensitively.
     """
-    compact = re.sub(r"[^0-9a-fA-F]", "", mac or "")
-    suffix = compact[-4:].upper() if len(compact) >= 4 else "0000"
-    return "YuanDianOme-" + suffix, ""
+    return "YuanDianOme-0001", ""
 
 
 def parse_iw_scan(text: str) -> list[dict]:

@@ -69,13 +69,13 @@ class WifiCredentialTests(unittest.TestCase):
 class WifiConfigTests(unittest.TestCase):
     def test_ap_credentials_default(self):
         ssid, password = make_ap_credentials("54:01:4a:ef:bf:b0")
-        self.assertEqual(ssid, "YuanDianOme-BFB0")
+        self.assertEqual(ssid, "YuanDianOme-0001")
         self.assertEqual(password, "")
 
     def test_hostapd_config_is_open_ap(self):
-        conf = make_hostapd_config("wlan0", "YuanDianOme-BFB0", "")
+        conf = make_hostapd_config("wlan0", "YuanDianOme-0001", "")
         self.assertIn("interface=wlan0", conf)
-        self.assertIn("ssid=YuanDianOme-BFB0", conf)
+        self.assertIn("ssid=YuanDianOme-0001", conf)
         self.assertIn("auth_algs=1", conf)
         self.assertNotIn("wpa=", conf)
         self.assertNotIn("wpa_passphrase", conf)
@@ -123,7 +123,7 @@ class DummyPortalManager:
         self.requests = []
 
     def public_status(self):
-        return {"mode": "ap", "state": "waiting", "ap_ssid": "YuanDianOme-BFB0"}
+        return {"mode": "ap", "state": "waiting", "ap_ssid": "YuanDianOme-0001"}
 
     def queue_credentials(self, ssid, password, hidden):
         self.requests.append((ssid, password, hidden))
@@ -223,7 +223,7 @@ class PortalCaptiveProbeTests(unittest.TestCase):
     def test_new_wifi_api_returns_serial_and_queues(self):
         with patch("yuandianome.wifi_provision.read_board_serial", return_value="0123456789abcdef"):
             status, body = self.post_json("/api/wifi", {
-                "ssid": "Home", "password": "12345678", "sn": "YuanDianOme-BFB0",
+                "ssid": "Home", "password": "12345678", "sn": "YuanDianOme-0001",
             })
         self.assertEqual(status, 200)
         self.assertEqual(body["code"], 0)
@@ -232,7 +232,7 @@ class PortalCaptiveProbeTests(unittest.TestCase):
 
     def test_new_wifi_api_rejects_invalid_credentials(self):
         status, body = self.post_json("/api/wifi", {
-            "ssid": "Home", "password": "short", "sn": "YuanDianOme-BFB0",
+            "ssid": "Home", "password": "short", "sn": "YuanDianOme-0001",
         })
         self.assertEqual(status, 400)
         self.assertEqual(body["code"], 400)
