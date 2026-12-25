@@ -1,46 +1,63 @@
 # WiFi 配网与联网（wifi_provision）
 
-板端在无可用 WiFi 时自行启动 SoftAP，手机连上后通过网页或配套小程序完成配网；
-连上家庭 2.4 GHz WiFi 后持久化凭据，下次上电自动回连；连接失败会自动回退 AP。
+板端无可用 WiFi 时自行启动 SoftAP，手机连接后通过**新版小程序的 AP 配网流程**或
+浏览器门户完成配网；连上家庭 2.4 GHz WiFi 并拿到 DHCP 后持久化凭据，下次上电自动回连；
+连接失败或断线会回退 AP。
 
-## 配网流程
+## 热点与配网流程
 
 1. 板子通电，等待约 30–45 秒（首次没有保存凭据时约 10 秒）。手机 WiFi 列表出现
-   **`yuandian-ome-0001`**，默认密码 **`00000000`**。
-2. 手机连接该热点。**Captive Portal 自动跳转已关闭**：连接后不会自动弹系统登录页，
-   手机若提示“此网络无法上网”请选择“保持连接”。
-   - 手动方式：手机浏览器打开 **`http://192.168.4.1/`**
-   - 小程序方式：使用配套小程序的“新设备配网”
-3. 页面/接口扫描附近 2.4 GHz WiFi。选择网络（或手工输入 SSID）、填 WiFi 密码并提交。
-4. 板子关闭 AP，切换到 STA 模式连接家庭路由器。只有 **WPA 关联成功且 DHCP 拿到 IP**
-   后才会持久保存凭据。
-5. 连接成功后热点消失，手机回到原 WiFi。可在路由器 DHCP 客户端中查找板子 IP。
-6. 连接失败约 22 秒后热点重新出现；手机重新连到 `yuandian-ome-0001` 刷新页面可看到
-   `last_error` 并重试。
+   **`Ome-`** 前缀的开放热点，名称为 `Ome-<wlan0 MAC 后6位大写>`，例如 `Ome-EFBFB0`；
+   **无密码**。
+2. 在新版小程序里进入“新设备配网”，扫描会匹配 `Ome-` / `YuanDianOme-` 前缀；
+   连接设备热点后，手机切换到 `http://192.168.4.1`。
+   - 也可以手动：手机 WiFi 里连上 `Ome-...`，再用浏览器打开 `http://192.168.4.1/`
+3. 在配网页面输入家里的 2.4 GHz WiFi 名称与密码并提交。新小程序调用：
+
+   ```http
+   POST http://192.168.4.1/api/wifi
+   Content-Type: application/json
+
+   {"ssid":"Home-2.4G","password":"********","sn":"Ome-EFBFB0"}
+   ```
+
+   设备成功收到后立即返回：
+
+   ```json
+   {"code":0,"msg":"已收到配网信息","data":{"sn":"<硬件序列号>"}}
+   ```
+
+   `sn` 返回真实硬件序列号，不信任客户端传的 `sn` 字段（小程序实际把设备热点 SSID 填在这里）。
+4. 板端关闭 AP，切到 STA 模式连接家里 WiFi；**WPA 关联成功且 DHCP 拿到 IP** 后才持久化
+   凭据到 `/yuandianome/wifi/saved.conf`。
+5. 手机切回家庭 WiFi（小程序等 `settleDelay`，默认 1200 ms）后，继续用返回的 `sn`、
+   `wifiSsid`、`provisioned=true` 调 `createDevice`。
+6. 失败时约 22 秒后回到 AP waiting；重试。整个过程 Captive Portal 自动跳转是关闭的
+   （系统连通性探测返回成功），不会自动弹登录页。
 
 其它行为：
 
-- 有已保存凭据：开机自动连接；若连续约 22 秒连不上，自动回退 AP。
-- 运行中掉线：先由 `wpa_supplicant` 自动重连；约 90 秒仍连不上也会回退 AP。
-- 热点名称固定为 `yuandian-ome-0001`，不按 MAC 后缀变化。
-- 板子只扫描/连接 **2.4 GHz**。
-- 改过配网热点密码后，手机需“忘记网络”再重新输入；否则可能仍用缓存的旧密码。
+- 有已保存凭据：开机自动连接；连续约 22 秒连不上会回退 AP。
+- 运行中掉线：`wpa_supplicant` 自动重连；约 90 秒仍连不上也回退 AP。
+- 只扫描/连接 **2.4 GHz**；支持隐藏 WiFi（门户 `/api/connect` 的 `hidden`）。
 - `wifi_provision reset` 删除已保存 WiFi 凭据并重启 WiFi 管理器；需重新进入配网 AP。
+- 设备心跳收到 `1020001005`（明确解绑）时会自动 reset + 重启 WiFi 管理器回 AP。
 
 ## HTTP 接口
 
-具体实现与字段以 `/yuandianome/app/yuandianome/wifi_provision.py` 为准。
+具体实现以 `/yuandianome/app/yuandianome/wifi_provision.py` 为准。
 
 | 接口 | 说明 |
 |---|---|
+| `POST /api/wifi` | **新版小程序配网接口**：`{ssid,password,sn}` → `{code:0,data:{sn}}`；成功后异步切 STA |
 | `GET /api/status` | 当前 `mode`（ap/sta）、`state`、`serial`、`last_error`、网络列表等 |
 | `GET /api/scan` | 扫描附近的 2.4G 网络：`{networks:[{ssid,signal_dbm,channel}]}` |
-| `POST /api/connect` | body：`{ssid,password,hidden}`；提交后板端尝试 STA 连接 |
+| `POST /api/connect` | 旧浏览器门户用：`{ssid,password,hidden}` → `202 {ok:true}`，同样启动 STA 连接 |
 | `GET /` 或 `/index.html` | 手动配网页面（仅 Host 为 `192.168.4.1` 时返回该页面） |
 
-系统连通性探测（如 Android `/generate_204`、iOS captive 检测等）返回成功/空内容，
-不返回重定向，因此不会自动弹出门户。需要用户手动打开 `http://192.168.4.1/`
-或使用小程序。
+`/api/wifi` 的 `code` 为 `0`/`200` 才表示成功；校验错误返回 HTTP 400 + `{code:400,msg,error}`，
+已有配网请求处理中返回 HTTP 409。旧 `/api/connect` 的错误响应同时保留 `error` 字段兼容。
+
 
 ## 文件与状态
 
@@ -50,7 +67,7 @@
   同时同步到 `/etc/wpa_supplicant.conf`
 - 临时配置：`/yuandianome/wifi/hostapd.conf`、`dnsmasq.conf`、`candidate.conf`、`scan.json`
 - 状态：`/yuandianome/state/wifi_status.json`（`mode=ap|sta`、`state=waiting|connecting|connected`、
-  `last_error`、`serial` 等）
+  `last_error`、`ap_ssid`、`serial` 等）
 - PID：`/yuandianome/state/wifi_manager.pid`；日志：`/yuandianome/logs/wifi.log`
 
 手工切换 WiFi（旧 WiFi 仍可用时）：
@@ -62,17 +79,19 @@ PYTHONPATH=/yuandianome/app python3 -m yuandianome.wifi_provision reset
 ```
 
 有已保存 WiFi 时不要直接改 `/etc/wpa_supplicant.conf`，配网管理器开机会从
-`/yuandianome/wifi/saved.conf` 恢复。没有物理“重新配网”按键；量产建议在结构/固件层
-增加长按恢复出厂或按键重配网。
+`/yuandianome/wifi/saved.conf` 恢复。
 
 ## 解绑自动回 AP
 
 设备被明确释放后，服务端心跳接口返回 `1020001005`；心跳插件在确认 `was_bound=true` 时
-自动执行上述 reset + `S99zwifimgr restart`，回到 `yuandian-ome-0001` AP 供再次绑定。
+自动执行上述 reset + `S99zwifimgr restart`，回到新的 `Ome-<MAC后6位>` 开放 AP 供再次绑定。
 清库/回滚/租户不一致返回通用 `1020001000`，不会清 WiFi。协议细节见
 [心跳文档](backend-heartbeat.md)。
 
 ## 安全边界
 
-默认热点名/密码、`http://192.168.4.1` 和简单门户只适合开发/原型。量产应使用每台独立
-配网密码、限制门户 API、验证输入长度/格式，并考虑配网阶段的物理在场证明。
+- AP 为**开放热点（无 WPA 密码）**；AP 客户端防火墙只允许 DHCP、DNS、HTTP 配网门户，
+  其它流量 DROP。这适合开发/原型；量产应增加物理在场证明、限时配网窗口等控制。
+- Captive Portal 自动跳转关闭，配网页仍需手动打开或由小程序调用。
+- `/api/wifi` 返回真实硬件序列号；不接受客户端传入的 SN 作为身份。
+- 无物理“重新配网”按键；量产建议增加长按恢复出厂/重配网。

@@ -148,9 +148,9 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 
 ## WiFi 配网
 
-- 无已保存 WiFi（或连接失败）时，`wifi_provision` 启动 AP：SSID **`yuandian-ome-0001`**，密码 **`00000000`**，门户 **`http://192.168.4.1/`**（默认值仅适用于开发/原型）。
-- 接口：`GET /api/status`（含设备 `serial`）、`GET /api/scan`、`POST /api/connect`（`{ssid,password,hidden}`）。
-- **Captive Portal 自动重定向已关闭**：iOS/Android 的系统联网探测会得到成功响应，手机连上板载热点后不会自动弹系统登录页。用手机浏览器手动打开 `http://192.168.4.1/`，或使用配套小程序“新设备配网”。
+- 无已保存 WiFi（或连接失败）时，`wifi_provision` 启动**开放配网热点**：SSID **`Ome-<wlan0 MAC 后6位大写>`**（如 `Ome-EFBFB0`），**无密码**；同时保留门户 `http://192.168.4.1/`。
+- 新版小程序扫描 `Ome-` / `YuanDianOme-` 前缀的 AP，连接设备热点后调用 `POST /api/wifi`（`{ssid,password,sn}`）；设备返回 `{"code":0,"data":{"sn":"<硬件序列号>"}}`，随后手机切回家庭 WiFi。兼容旧浏览器门户的 `GET /api/status`、`GET /api/scan`、`POST /api/connect`（`{ssid,password,hidden}`）。
+- **Captive Portal 自动重定向已关闭**：iOS/Android 的系统联网探测会得到成功响应，手机连上板载热点后不会自动弹系统登录页。用手机浏览器手动打开 `http://192.168.4.1/`，或用配套小程序“新设备配网”。
 - 连接成功只在 WPA 关联并拿到 DHCP 后才持久化凭据到 `/yuandianome/wifi/saved.conf`；失败约 22 秒后回退 AP；运行中断线约 90 秒后回退 AP。
 - `wifi_provision reset` 删除已保存 WiFi 凭据并重启 WiFi 管理器即可回到 AP。
 - 设备**已明确解绑/释放**后，心跳插件会自动执行上述 reset + 重启 WiFi 管理器回到 AP，供下一次“新设备配网”。
@@ -225,7 +225,7 @@ python3 -m unittest discover -s tests
 
 ## 原型注意事项
 
-- 默认配网热点密码 `00000000`、部署级共享 `X-Ome-Device-Secret` 仅用于开发/原型。量产应改为每台独立密码和每设备密钥。
+- 配网热点是开放热点（无密码，但 AP 客户端仅允许 DHCP/DNS/门户），以及部署级共享 `X-Ome-Device-Secret`，仅用于开发/原型。量产应增加配网阶段安全边界并改为每设备密钥。
 - 板端无 RTC 电池；掉电后时间可能回到 2021 年，长期部署建议 RTC 电池或 NTP。
 - 上电时门需处于关闭状态；若上电时开着门，关门后需要重启重新标定。
 - `rkipc` 常驻占用摄像头；当前录像是从它的 RTSP 抓流，摄像头硬件保持供电。

@@ -98,8 +98,8 @@ def make_wpa_supplicant_config(ssid: str, password: str, hidden: bool = False) -
 
 
 def make_hostapd_config(interface: str, ssid: str, password: str) -> str:
-    # The provisioning AP uses the board's fixed default SSID/password.
-    return "\n".join([
+    # The mini-program scans for Ome-* APs and connects without a password.
+    lines = [
         "interface=" + interface,
         "driver=nl80211",
         "ctrl_interface=/var/run/hostapd",
@@ -111,13 +111,17 @@ def make_hostapd_config(interface: str, ssid: str, password: str) -> str:
         "wmm_enabled=1",
         "auth_algs=1",
         "ignore_broadcast_ssid=0",
-        "wpa=2",
-        "wpa_passphrase=" + password,
-        "wpa_key_mgmt=WPA-PSK",
-        "rsn_pairwise=CCMP",
-        "wpa_pairwise=CCMP",
-        "",
-    ])
+    ]
+    if password:
+        lines += [
+            "wpa=2",
+            "wpa_passphrase=" + password,
+            "wpa_key_mgmt=WPA-PSK",
+            "rsn_pairwise=CCMP",
+            "wpa_pairwise=CCMP",
+        ]
+    lines.append("")
+    return "\n".join(lines)
 
 
 def make_dnsmasq_config(interface: str, gateway: str) -> str:
@@ -138,13 +142,15 @@ def make_dnsmasq_config(interface: str, gateway: str) -> str:
 
 
 def make_ap_credentials(mac: str) -> tuple[str, str]:
-    """Return the board's fixed provisioning AP credentials.
+    """Return the open provisioning AP name expected by the mini-program.
 
-    ``mac`` is kept in the signature for callers/tests from the previous
-    per-device SSID scheme.  The default AP is fixed by product requirement:
-    SSID ``yuandian-ome-0001`` and WPA2 password ``00000000``.
+    The client scans for AP names beginning with ``Ome-`` (case-insensitive)
+    and connects with an empty password.  Include the last 6 hex digits of
+    the WiFi MAC so nearby devices can be told apart.
     """
-    return "yuandian-ome-0001", "00000000"
+    compact = re.sub(r"[^0-9a-fA-F]", "", mac or "")
+    suffix = compact[-6:].upper() if len(compact) >= 6 else "000000"
+    return "Ome-" + suffix, ""
 
 
 def parse_iw_scan(text: str) -> list[dict]:
@@ -371,8 +377,9 @@ class PortalHandler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
-        if urlparse(self.path).path != "/api/connect":
-            self._json(404, {"error": "not found"})
+        path = urlparse(self.path).path
+        if path not in ("/api/connect", "/api/wifi"):
+            self._json(404, {"code": 404, "msg": "not found", "error": "not found"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -388,15 +395,26 @@ class PortalHandler(BaseHTTPRequestHandler):
             hidden = bool(body.get("hidden", False))
             validate_network_credentials(ssid, password)
         except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, ValueError) as exc:
-            self._json(400, {"error": str(exc) or "输入有误"})
+            message = str(exc) or "输入有误"
+            self._json(400, {"code": 400, "msg": message, "error": message})
             return
         try:
             self.manager.queue_credentials(ssid, password, hidden)
         except RuntimeError as exc:
-            self._json(409, {"error": str(exc)})
+            self._json(409, {"code": 409, "msg": str(exc), "error": str(exc)})
             return
         log.info("portal received network request: ssid=%r hidden=%s password_set=%s",
                  ssid, hidden, bool(password))
+        if path == "/api/wifi":
+            # New in-app provisioning contract: return the real hardware SN.
+            # The client sends the AP SSID in ``sn``; never echo it as the SN.
+            try:
+                serial = read_board_serial() or ""
+            except Exception:  # pragma: no cover - defensive on unusual hardware
+                serial = ""
+            self._json(200, {"code": 0, "msg": "已收到配网信息",
+                             "data": {"sn": serial}, "ok": True})
+            return
         self._json(202, {"ok": True, "message": "正在尝试连接"})
 
 
@@ -438,7 +456,7 @@ class WifiProvisioner:
             mac = Path("/sys/class/net/%s/address" % self.interface).read_text().strip()
             return make_ap_credentials(mac)
         except (OSError, ValueError):
-            return "yuandian-ome-0001", "00000000"
+            return make_ap_credentials("")
 
     def _write_status(self, **fields):
         self._status = {"updated_epoch": round(time.time(), 3), **fields}

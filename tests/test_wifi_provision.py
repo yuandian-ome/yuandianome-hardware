@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+import json
 import shutil
 import threading
 from unittest.mock import patch
@@ -68,17 +69,23 @@ class WifiCredentialTests(unittest.TestCase):
 class WifiConfigTests(unittest.TestCase):
     def test_ap_credentials_default(self):
         ssid, password = make_ap_credentials("54:01:4a:ef:bf:b0")
-        self.assertEqual(ssid, "yuandian-ome-0001")
-        self.assertEqual(password, "00000000")
+        self.assertEqual(ssid, "Ome-EFBFB0")
+        self.assertEqual(password, "")
 
-    def test_hostapd_config_contains_ap_and_wpa2(self):
-        conf = make_hostapd_config("wlan0", "yuandian-ome-0001", "00000000")
+    def test_hostapd_config_is_open_ap(self):
+        conf = make_hostapd_config("wlan0", "Ome-EFBFB0", "")
         self.assertIn("interface=wlan0", conf)
-        self.assertIn("ssid=yuandian-ome-0001", conf)
+        self.assertIn("ssid=Ome-EFBFB0", conf)
+        self.assertIn("auth_algs=1", conf)
+        self.assertNotIn("wpa=", conf)
+        self.assertNotIn("wpa_passphrase", conf)
+        self.assertIn("channel=6", conf)
+
+    def test_hostapd_config_supports_wpa_when_password_set(self):
+        conf = make_hostapd_config("wlan0", "Ome-TEST", "12345678")
         self.assertIn("wpa=2", conf)
         self.assertIn("wpa_key_mgmt=WPA-PSK", conf)
-        self.assertIn("wpa_passphrase=00000000", conf)
-        self.assertIn("channel=6", conf)
+        self.assertIn("wpa_passphrase=12345678", conf)
 
     def test_scan_parser_ignores_hidden_and_keeps_strongest(self):
         sample = "\n".join([
@@ -112,8 +119,14 @@ class DummyPortalManager:
     gateway = "192.168.4.1"
     scan_results = [{"ssid": "Home", "signal_dbm": -40.0, "channel": 1}]
 
+    def __init__(self):
+        self.requests = []
+
     def public_status(self):
-        return {"mode": "ap", "state": "waiting", "ap_ssid": "yuandian-ome-0001"}
+        return {"mode": "ap", "state": "waiting", "ap_ssid": "Ome-EFBFB0"}
+
+    def queue_credentials(self, ssid, password, hidden):
+        self.requests.append((ssid, password, hidden))
 
 
 class PortalCaptiveProbeTests(unittest.TestCase):
@@ -133,6 +146,9 @@ class PortalCaptiveProbeTests(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join(timeout=3)
 
+    def setUp(self):
+        self.server.portal_manager.requests.clear()
+
     def request(self, path, host):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=3)
         try:
@@ -141,6 +157,20 @@ class PortalCaptiveProbeTests(unittest.TestCase):
             body = res.read()
             location = res.getheader("Location")
             return res.status, body, location
+        finally:
+            conn.close()
+
+    def post_json(self, path, payload):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            body = json.dumps(payload).encode("utf-8")
+            conn.request("POST", path, body=body, headers={
+                "Host": "192.168.4.1",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+            })
+            res = conn.getresponse()
+            return res.status, json.loads(res.read().decode("utf-8"))
         finally:
             conn.close()
 
@@ -189,6 +219,33 @@ class PortalCaptiveProbeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'"mode": "ap"', body)
         self.assertIsNone(location)
+
+    def test_new_wifi_api_returns_serial_and_queues(self):
+        with patch("yuandianome.wifi_provision.read_board_serial", return_value="0123456789abcdef"):
+            status, body = self.post_json("/api/wifi", {
+                "ssid": "Home", "password": "12345678", "sn": "Ome-EFBFB0",
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(body["code"], 0)
+        self.assertEqual(body["data"]["sn"], "0123456789abcdef")
+        self.assertEqual(self.server.portal_manager.requests, [("Home", "12345678", False)])
+
+    def test_new_wifi_api_rejects_invalid_credentials(self):
+        status, body = self.post_json("/api/wifi", {
+            "ssid": "Home", "password": "short", "sn": "Ome-EFBFB0",
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], 400)
+        self.assertTrue(body.get("msg"))
+        self.assertEqual(self.server.portal_manager.requests, [])
+
+    def test_legacy_connect_api_still_works(self):
+        status, body = self.post_json("/api/connect", {
+            "ssid": "Home", "password": "12345678", "hidden": False,
+        })
+        self.assertEqual(status, 202)
+        self.assertTrue(body.get("ok"))
+        self.assertEqual(self.server.portal_manager.requests, [("Home", "12345678", False)])
 
 
 class StationConnectFlowTests(unittest.TestCase):
