@@ -9,10 +9,16 @@
 1. 板子通电，等待约 30–45 秒（首次没有保存凭据时约 10 秒）。手机 WiFi 列表出现
    **`YuanDianOme-`** 前缀的开放热点，名称为 `YuanDianOme-<wlan0 MAC 后4位大写>`，例如 `YuanDianOme-BFB0`；
    **无密码**。
-2. 在新版小程序里进入“新设备配网”，扫描会匹配 `YuanDianOme-` 前缀（兼容旧 `Ome-` 热点）；
-   连接设备热点后，手机切换到 `http://192.168.4.1`。
-   - 也可以手动：手机 WiFi 里连上 `YuanDianOme-...`，再用浏览器打开 `http://192.168.4.1/`
-3. 在配网页面输入家里的 2.4 GHz WiFi 名称与密码并提交。新小程序调用：
+2. 在新版小程序里进入 `+ → 添加设备`，按 `YuanDianOme-` 前缀匹配设备热点（兼容旧 `Ome-` 热点）：
+   - **Android**：小程序可直接扫描并列出附近符合前缀的设备。点卡片后，小程序会自动
+     `wx.connectWifi` 连接该热点（需开启系统定位并授权微信位置权限）。
+   - **iPhone**：iOS 不允许小程序枚举附近 WiFi；`wx.getWifiList` 在当前 iOS 只会跳到
+     “设置 → 微信”的权限页，拿不到热点列表。首次需在手机“设置 → 无线局域网”里点击
+     `YuanDianOme-<4位后缀>`（无密码，提示无互联网时选继续使用），回到添加设备页点
+     “检测设备热点”。之后读取板端列表、提交密码、切回家庭 WiFi 都自动完成。
+3. 手机连上设备热点后，配网页调用 `GET http://192.168.4.1/api/scan`，直接列出板端
+   扫描到的 2.4GHz 家庭 WiFi 供用户点选（不要求手动输入 SSID；点“重新获取”可再拉一次）。
+   选中后只输入密码并提交。新版小程序调用：
 
    ```http
    POST http://192.168.4.1/api/wifi
@@ -51,7 +57,7 @@
 |---|---|
 | `POST /api/wifi` | **新版小程序配网接口**：`{ssid,password,sn}` → `{code:0,data:{sn}}`；成功后异步切 STA |
 | `GET /api/status` | 当前 `mode`（ap/sta）、`state`、`serial`、`last_error`、网络列表等 |
-| `GET /api/scan` | 扫描附近的 2.4G 网络：`{networks:[{ssid,signal_dbm,channel}]}` |
+| `GET /api/scan` | 返回板端扫描到的 2.4G 网络：`{networks:[{ssid,signal_dbm,channel}]}`；配网页用它列出可选家庭 WiFi |
 | `POST /api/connect` | 旧浏览器门户用：`{ssid,password,hidden}` → `202 {ok:true}`，同样启动 STA 连接 |
 | `GET /` 或 `/index.html` | 手动配网页面（仅 Host 为 `192.168.4.1` 时返回该页面） |
 
