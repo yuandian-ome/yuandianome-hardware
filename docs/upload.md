@@ -1,27 +1,54 @@
-# 门事件 MP4 上传（upload_http）
+# 门事件 MP4 流式上传（upload_http）
 
-`upload_http` 在 `session.saved` 事件到来后，把已经保存完成的 MP4 加入持久化队列，
-由后台线程通过 HTTP/1.1 chunked 请求流式上传，失败按指数退避重试。网络 I/O 不阻塞
-门传感器采样和下一次录像。
+2026-12-24 已实现并集成。**2026-12-25 当前部署**已启用 `upload_http`，指向云端
+`https://yuandianome.top/video/api/videos/stream`（`PUT`，`video/mp4`，`verify_tls=true`）。
+Cloud Nginx 将该路径反代到云上回看服务 `127.0.0.1:3000` 的 `PUT /api/videos/stream`。
 
-## 配置
+> 开门期间的实时流是独立通道，见[开门实时流推送与云端录制](live-streaming.md)；
+> 本文的 `upload_http` 仍负责关门后上传最终 MP4，两者互不替代。
 
-在 `/yuandianome/config.json` 的 `plugins` 列表中设置：
+> **2026-12-25 23:23 真实门事件已端到端上传成功**：门事件
+> `20261225-232259-924` 的最终 MP4 为 **3,507,253 字节 → HTTP 201**，云上独立回看服务的
+> `/video/api/videos` 已出现 `yuandianome_20261225-232259-924.mp4`（`createdAt`
+> 2026-12-25T15:23:07.643Z），`/opt/yuandianome/replay/uploads/` 已有对应文件。
+> 目前该文件还不在后端 `ome_media_asset`（0 条）里，**小程序回看页所用的后端列表尚未关联**。
+
+## 当前实现的范围
+
+- 事件源：内核的 **`session.saved`** 事件（一次门开到关的正式会话保存完成后）。
+  上传的是该会话已经封装的最终 MP4（含音频），不是边录边传的原始 TS，也没有接视觉
+  “第一件/最后一件物品”门控；后者仍是离线原型。
+- 插件以 `session.saved` 事件的 `path`、`session_id` 建上传任务，入内存队列并持久化到
+  `/yuandianome/state/upload-queue.json`。事件处理只读小文件/写小 JSON，立即返回；
+  **不阻塞门状态与录像主循环**。
+- 后台 `upload-http` 线程读取 MP4 并分块发送，默认每块 64 KiB，HTTP/1.1
+  `Transfer-Encoding: chunked`；边读边发，不会把整段视频读进内存。
+- 请求头包含 `Content-Type`、`X-Session-Id`、`Idempotency-Key`、`Content-Disposition` 等，
+  另可配置 `headers`。
+- 任一 HTTP 2xx 算成功。非 2xx、连接失败或超时进入重试：默认最多 5 次，
+  `retry_base_s=2` 秒，指数退避上限 `retry_max_s=60` 秒。达到上限后任务从队列移除并
+  发布 `upload.failed`，本地录像保留；成功后发布 `upload.completed`。
+- 待传任务跨服务重启保留（重启后重试次数归零）。若原录像在长期离线期间被存储配额清理，
+  任务会以 `file_missing` 丢弃（队列只存路径，不复制 MP4）。
+- 状态写到 `/yuandianome/state/upload-status.json`；每次成功/失败/排队/重试也会写入
+  `/yuandianome/logs/service.log`（`UPLOAD QUEUED` / `UPLOAD OK` / `UPLOAD ERROR`）。
+
+## 当前生产配置（板端 `/yuandianome/config.json`）
 
 ```json
 {
   "id": "upload_http",
   "enabled": true,
   "settings": {
-    "url": "http://<video-host>:3000/api/videos/stream",
-    "method": "PUT",
-    "content_type": "video/mp4",
+    "url": "https://yuandianome.top/video/api/videos/stream",
     "headers": {},
     "timeout_s": 30.0,
     "chunk_bytes": 65536,
     "max_attempts": 5,
     "retry_base_s": 2.0,
     "retry_max_s": 60.0,
+    "method": "PUT",
+    "content_type": "video/mp4",
     "verify_tls": true,
     "queue_path": "/yuandianome/state/upload-queue.json",
     "status_path": "/yuandianome/state/upload-status.json"
@@ -29,43 +56,37 @@
 }
 ```
 
-- `config.example.json` 中 `upload_http` 默认关闭、URL 为空；`method` 的代码默认是 `POST`。
-  若对接的流式接口是 `PUT /api/videos/stream`，请显式改为 `PUT`。
-- `max_attempts=5`：达到上限后把该任务从队列移除并发布 `upload.failed`（`attempts` 为尝试次数）；
-  `0` 表示无限重试。
-- `verify_tls=true` 时会校验证书；自签名 HTTPS 需自行配置信任，不建议直接关闭。
-- 可通过 `headers` 添加部署方的认证头（不要写进仓库）。
+- 真实 URL、密钥只在板端 `/yuandianome/config.json`，不写进仓库。
+- 改配置后要 `/etc/init.d/S99yuandianome restart` 才生效（配置在启动时读取）。
+- 云上视频服务的回看地址前缀是 `https://yuandianome.top/video`，前端 `videoBaseUrl`
+  与之一致。上传记录的 `originalName` 未指定 `X-Filename` 时会是 `stream-<timestamp>.mp4`。
+- 现有后端媒体回看与独立的视频上传服务之间是否自动关联属于待验证项；本轮未产生新录像。
 
-## 请求约定
+## 服务器端约定
 
-- 仅发送**最终保存好的完整 MP4**（`records/YYYY-MM-DD/yuandianome_*.mp4`），不会上传半成品。
-- 请求体：`Transfer-Encoding: chunked` 的完整文件；不预带 `Content-Length`。
-  读取分块大小由 `chunk_bytes` 控制（默认 64 KiB）。
-- 自动附加请求头：
-  - `Idempotency-Key: <session_id>`
-  - `X-Session-Id: <session_id>`
-  - `X-Filename: <filename>`
-  - `Content-Disposition: attachment; filename="<filename>"`
-  - `Content-Type`：`settings.content_type`，默认 `video/mp4`
-- 任何 2xx 响应视为成功；非 2xx 或网络错误按 `retry_base_s * 2^(attempt-1)` 退避，上限
-  `retry_max_s`。重复上传使用相同 `Idempotency-Key`，服务端应做幂等处理。
-- 如果文件在排队后丢失，会丢弃该任务并发布 `upload.failed`（原因 `file_missing`）。
+- 接收 `PUT https://yuandianome.top/video/api/videos/stream`，`Content-Type: video/mp4`，
+  能解析 HTTP/1.1 chunked 请求体；云上 Node 回看服务写入 `uploads/` 后返回 HTTP 201。
+- 请求头：`X-Session-Id`、`Idempotency-Key`、`Content-Disposition`、`Content-Type`。
+  重试可能使同一 `Idempotency-Key` 重复到达；当前 Node 流式接口不保证去重，需后续确认。
+- 不跟随 3xx 重定向；`https://yuandianome.top` 使用 Let's Encrypt 证书，板端需正确系统时间
+  （板子无电池 RTC，2026-12-25 已手工校时）。
 
-## 状态与重试
+## 已在本机/板端验证的历史结果
 
-- `/yuandianome/state/upload-queue.json`：待传/重试中的队列，服务重启后恢复。
-- `/yuandianome/state/upload-status.json`：`last_result`、`last_session_id`、`last_error`、
-  `last_attempts`、`last_status`、`last_bytes`、`last_chunks`、`last_elapsed_s` 等最近一次状态。
-- 日志：`/yuandianome/logs/service.log` 中搜索 `UPLOAD`。
-- 成功会发布 `upload.completed`；重试耗尽/文件丢失发布 `upload.failed`。
+- 上传单测（HTTP 非 2xx、事件后台上传、500→成功重试、空 URL 不排队、重启队列恢复等）通过。
+- 板端真实摄像头/麦克风会话 + 临时本地 HTTP 接收端：事件顺序
+  `door.opened → session.started → door.closed → session.saved → upload.completed`；
+  落盘 MP4 **1,065,318 字节**，HTTP 201、两端 SHA-256 一致，状态 `last_result=ok`。
+- 2026-12-24 通过 USB SSH 隧道到本机 3000 端口也完成过一次上传（1,062,754 字节，SHA-256 一致）。
+- 2026-12-25 23:23 真实门事件 `20261225-232259-924`：板端 `upload_http` 上传最终 MP4
+  3,507,253 字节，日志 `UPLOAD OK ... status=201`；云端独立视频服务列表已出现该条记录。
+  注意这是独立回看服务的 `/video/api/videos`，不是后端鉴权的 `/app-api/ome/media/list`。
 
-## 服务端需要做什么
+## 尚未完成 / 待验证
 
-本仓库只负责把 MP4 流式送到 `url`。目标服务端需：
-
-1. 接受 `PUT`/`POST` + `Transfer-Encoding: chunked` 的请求体（或使用支持的 HTTP 框架读取流）；
-2. 按 2xx 返回成功，非 2xx 返回错误；可记录 `Idempotency-Key` 做幂等；
-3. 保存/回放/将视频写入业务媒体库（例如 `ome_media_asset`）由服务端或配套视频服务实现。
-   仅上传成功不会自动出现在业务媒体列表。
-
-参考的视频服务实现不在本仓库。板端通过发送 `upload.completed` 事件和状态文件反映上传结果。
+- 云端独立回看列表已出现真实门事件 MP4，但后端 `ome_fridge_session` / `ome_media_asset`
+  仍为 0；小程序回看页调用的 `/app-api/ome/media/list` 还没有自动关联，需要后续接通
+  上传回调/媒体元数据。
+- 触发仍是**门开会话成片**，不是“第一件到最后一件物品”视觉事件；视觉门控只做了离线原型。
+- 长时间离线恢复、配额清理与待传任务冲突、云端对重复 `Idempotency-Key` 的处理未验证。
+- 上传文件命名没有设备/家庭元数据，多设备回看归属可能需后续补字段。
