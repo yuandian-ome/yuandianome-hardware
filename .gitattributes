@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+deploy/* text eol=lf
+tools/*.py text eol=lf

@@ -1,0 +1,292 @@
+"""Event plugin: report device liveness to the yuandianome backend.
+
+The plugin runs one small daemon thread.  It sends a heartbeat immediately
+after startup and then every ``interval_s`` seconds.  A failed heartbeat is
+retried with exponential backoff without blocking door sampling or recording.
+Successful backend heartbeats are what set ``ome_device_shadow.online`` and
+make the mini-program show the fridge as online.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from .. import __version__
+from ..identity import read_board_serial
+from .base import Plugin
+
+log = logging.getLogger(__name__)
+_IW_SIGNAL_RE = re.compile(r"signal:\s*(-?\d+)\s*dBm")
+DEVICE_RELEASED_CODE = 1_020_001_005
+
+
+def parse_iw_signal(output: str):
+    match = _IW_SIGNAL_RE.search(output or "")
+    return int(match.group(1)) if match else None
+
+
+class BackendApiError(RuntimeError):
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+        super().__init__("backend error code=%s msg=%s" % (code, message))
+
+
+class HeartbeatHttpPlugin(Plugin):
+    plugin_id = "heartbeat_http"
+    capability = None
+
+    def __init__(self, settings=None):
+        super().__init__(settings)
+        s = self.settings
+        self.url = str(s.get("url", "") or "").strip()
+        # Stable hardware serial: the backend resolves it to whichever device
+        # is currently bound, so re-adding a fridge never requires editing config.
+        self.device_sn = str(s.get("device_sn", "") or "").strip() or read_board_serial()
+        self.secret = str(s.get("secret", "") or "")
+        self.tenant_id = str(s.get("tenant_id", "1") or "1")
+        self.interval_s = max(0.01, float(s.get("interval_s", 30.0)))
+        self.timeout_s = max(0.1, float(s.get("timeout_s", 5.0)))
+        self.retry_base_s = max(0.01, float(s.get("retry_base_s", 2.0)))
+        self.retry_max_s = max(self.retry_base_s, float(s.get("retry_max_s", 60.0)))
+        self.power = str(s.get("power", "wall_usb") or "wall_usb")
+        self.zone = str(s.get("zone", "cold_front") or "cold_front")
+        self.firmware = str(s.get("firmware", "") or ("yuandianome %s" % __version__))
+        self.interface = str(s.get("interface", "wlan0") or "").strip()
+        battery = s.get("battery")
+        self.battery = int(battery) if battery is not None else None
+        self.status_path = Path(s.get("status_path", "/yuandianome/state/heartbeat-status.json"))
+        self.bound_state_path = Path(s.get("bound_state_path", "/yuandianome/state/heartbeat-bound.json"))
+        self._was_bound = self._load_bound_state()
+        self.headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
+            "tenant-id": self.tenant_id,
+            "X-Ome-Device-Secret": self.secret,
+        }
+        for key, value in (s.get("headers") or {}).items():
+            self.headers[str(key)] = str(value)
+
+        self._stop_event = threading.Event()
+        self._first_success = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._sequence = 0
+        self._failures = 0
+        self._last_result = "idle"
+        self._last_error = ""
+        self._last_ok_epoch: float | None = None
+        self._last_attempt_epoch: float | None = None
+        self._unbind_reset_done = False
+
+    # ---------- lifecycle ----------
+    def startup(self) -> None:
+        if not self.url or not self.device_sn:
+            log.info("heartbeat_http: url/device identity not configured; plugin idle")
+            return
+        if not self.secret:
+            log.warning("heartbeat_http: device secret is empty; backend will reject heartbeats")
+        self._stop_event.clear()
+        self._write_status()
+        self._thread = threading.Thread(target=self._worker, name="heartbeat-http", daemon=True)
+        self._thread.start()
+        log.info("heartbeat_http: worker started device_sn=%s interval=%.1fs url=%s",
+                 self.device_sn, self.interval_s, self.url)
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self.timeout_s + 1.0)
+
+    def wait_for_first_heartbeat(self, timeout_s: float = 5.0) -> bool:
+        """Testing/diagnostic helper: wait until the first POST was accepted."""
+        return self._first_success.wait(timeout_s)
+
+    # ---------- payload / HTTP ----------
+    def _load_bound_state(self) -> bool:
+        try:
+            data = json.loads(self.bound_state_path.read_text(encoding="utf-8"))
+            return bool(data.get("was_bound")) and str(data.get("device_sn") or "") == self.device_sn
+        except (OSError, ValueError):
+            return False
+
+    def _save_bound_state(self, was_bound: bool) -> None:
+        try:
+            self.bound_state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.bound_state_path.with_name(self.bound_state_path.name + ".tmp")
+            payload = {"device_sn": self.device_sn, "was_bound": bool(was_bound), "updated_epoch": time.time()}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.bound_state_path)
+        except OSError as exc:
+            log.warning("heartbeat_http: could not write bound state %s: %s", self.bound_state_path, exc)
+
+    def _read_wifi_signal(self):
+        if not self.interface:
+            return None
+        try:
+            result = subprocess.run(
+                ["iw", "dev", self.interface, "link"],
+                capture_output=True, text=True, timeout=min(2.0, self.timeout_s),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.debug("heartbeat_http: could not read wifi signal: %s", exc)
+            return None
+        if result.returncode != 0:
+            return None
+        return parse_iw_signal(result.stdout)
+
+    def _heartbeat_payload(self) -> dict:
+        self._sequence += 1
+        now = time.time()
+        payload = {
+            "eventId": "heartbeat-%s-%d-%d" % (self.device_sn, int(now * 1000), self._sequence),
+            "deviceSn": self.device_sn,
+            "type": "heartbeat",
+            "zone": self.zone,
+            "deviceTime": datetime.fromtimestamp(now, timezone.utc)
+                            .isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "power": self.power,
+            "firmware": self.firmware,
+        }
+        signal = self._read_wifi_signal()
+        if signal is not None:
+            payload["signal"] = signal
+        if self.battery is not None:
+            payload["battery"] = self.battery
+        return payload
+
+    def _post(self, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request = Request(self.url, data=body, headers=self.headers, method="POST")
+        try:
+            with urlopen(request, timeout=self.timeout_s) as response:
+                status = int(getattr(response, "status", 200) or 200)
+                raw = response.read(4096)
+        except HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read(2048).decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            raise RuntimeError("HTTP %s %s" % (exc.code, detail))
+        except URLError as exc:
+            raise RuntimeError("request failed: %s" % exc.reason)
+        except OSError as exc:
+            raise RuntimeError("request failed: %s" % exc)
+        if status >= 300:
+            raise RuntimeError("HTTP %s" % status)
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else None
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError("backend returned non-JSON response: %s" % exc)
+        if isinstance(data, dict) and data.get("code") not in (None, 0):
+            raise BackendApiError(data.get("code"), data.get("msg", ""))
+
+    def _reset_wifi_for_unbind(self) -> bool:
+        """After unbind the board SN no longer maps to a bound device.
+
+        Clear the saved home WiFi and reopen the setup AP so the board can be
+        bound again from the mini-program without any manual board commands.
+        """
+        if self._unbind_reset_done:
+            return False
+        self._unbind_reset_done = True
+        log.warning("heartbeat_http: device_sn=%s is not bound; clearing WiFi and reopening provisioning AP",
+                    self.device_sn)
+        try:
+            env = os.environ.copy()
+            env["PYTHONPATH"] = "/yuandianome/app"
+            reset = subprocess.run(
+                [sys.executable, "-m", "yuandianome.wifi_provision", "reset"],
+                cwd="/yuandianome/app", env=env, capture_output=True, text=True, timeout=10,
+            )
+            if reset.returncode != 0:
+                raise RuntimeError((reset.stderr or reset.stdout or "wifi_provision reset failed").strip()[-200:])
+            restart = subprocess.run(
+                ["/etc/init.d/S99zwifimgr", "restart"],
+                capture_output=True, text=True, timeout=30,
+            )
+            if restart.returncode != 0:
+                raise RuntimeError((restart.stderr or restart.stdout or "wifi manager restart failed").strip()[-200:])
+            log.warning("heartbeat_http: WiFi credentials cleared; provisioning AP reopened")
+            return True
+        except Exception as exc:
+            self._unbind_reset_done = False
+            log.error("heartbeat_http: failed to reset WiFi after unbind: %s", exc)
+            return False
+
+    def _write_status(self) -> None:
+        payload = {
+            "device_sn": self.device_sn,
+            "url": self.url,
+            "last_result": self._last_result,
+            "last_error": self._last_error,
+            "last_ok_epoch": self._last_ok_epoch,
+            "last_attempt_epoch": self._last_attempt_epoch,
+            "consecutive_failures": self._failures,
+            "was_bound": self._was_bound,
+            "interval_s": self.interval_s,
+            "updated_epoch": time.time(),
+        }
+        try:
+            self.status_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.status_path.with_name(self.status_path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.status_path)
+        except OSError as exc:
+            log.warning("heartbeat_http: could not write status %s: %s", self.status_path, exc)
+
+    def _worker(self) -> None:
+        failures = 0
+        wait_s = 0.0
+        while not self._stop_event.wait(wait_s):
+            self._last_attempt_epoch = time.time()
+            try:
+                self._post(self._heartbeat_payload())
+            except Exception as exc:
+                if isinstance(exc, BackendApiError) and str(exc.code) == str(DEVICE_RELEASED_CODE):
+                    # Only reset after this SN has previously been bound. During
+                    # first-time setup the board reaches the backend before the
+                    # app has created the device record; that must NOT wipe the
+                    # just-provisioned WiFi.
+                    if self._was_bound and self._reset_wifi_for_unbind():
+                        self._was_bound = False
+                        self._save_bound_state(False)
+                failures += 1
+                self._failures = failures
+                self._last_result = "error"
+                self._last_error = str(exc)
+                self._write_status()
+                wait_s = min(self.retry_max_s,
+                             self.retry_base_s * (2 ** min(failures - 1, 20)))
+                if self._unbind_reset_done:
+                    wait_s = min(wait_s, 5.0)
+                log.warning("heartbeat_http: heartbeat failed (%d): %s; retry in %.1fs",
+                            failures, exc, wait_s)
+                continue
+            failures = 0
+            self._failures = 0
+            self._last_result = "ok"
+            self._last_error = ""
+            self._last_ok_epoch = time.time()
+            self._unbind_reset_done = False
+            if not self._was_bound:
+                self._was_bound = True
+                self._save_bound_state(True)
+            self._write_status()
+            self._first_success.set()
+            log.info("heartbeat_http: heartbeat ok device_sn=%s", self.device_sn)
+            wait_s = self.interval_s
+
+
+PLUGIN = HeartbeatHttpPlugin

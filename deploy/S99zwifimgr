@@ -1,0 +1,86 @@
+#!/bin/sh
+# WiFi first-time provisioning manager (SoftAP + phone portal, then STA).
+# Sorts after S99yuandianome and after the vendor WiFi driver has been loaded.
+
+NAME=wifi_manager
+PYTHON=/usr/bin/python3
+APP=/yuandianome/app
+PIDFILE=/yuandianome/state/wifi_manager.pid
+LOGFILE=/yuandianome/logs/wifi.log
+
+mkdir -p /yuandianome/state /yuandianome/logs /yuandianome/wifi
+
+is_running() {
+    [ -s "$PIDFILE" ] || return 1
+    kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+}
+
+start() {
+    if is_running; then
+        echo "$NAME already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    rm -f "$PIDFILE"
+    cd "$APP" || return 1
+    PYTHONPATH="$APP" PYTHONUNBUFFERED=1 nohup "$PYTHON" -m yuandianome.wifi_provision run \
+        >> "$LOGFILE" 2>&1 </dev/null &
+    pid=$!
+    echo "$pid" > "$PIDFILE"
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "$NAME started (pid $pid)"
+        return 0
+    fi
+    echo "$NAME failed to start; see $LOGFILE"
+    rm -f "$PIDFILE"
+    return 1
+}
+
+stop() {
+    if is_running; then
+        pid=$(cat "$PIDFILE")
+        kill -TERM "$pid" 2>/dev/null
+        n=0
+        while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 100 ]; do
+            sleep 0.2
+            n=$((n + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "$NAME did not stop gracefully; SIGKILL"
+            kill -KILL "$pid" 2>/dev/null
+        fi
+    else
+        echo "$NAME not running"
+    fi
+    rm -f "$PIDFILE"
+    # Defensive cleanup if a previous manager was killed without its finally block.
+    killall hostapd dnsmasq 2>/dev/null
+    for p in $(pidof wpa_supplicant); do
+        if tr '\0' ' ' < /proc/$p/cmdline | grep -q '/yuandianome/wifi/'; then
+            kill "$p" 2>/dev/null
+        fi
+    done
+    for p in $(pidof udhcpc); do
+        if tr '\0' ' ' < /proc/$p/cmdline | grep -q 'wlan0'; then
+            kill "$p" 2>/dev/null
+        fi
+    done
+    echo "$NAME stopped"
+}
+
+status() {
+    if is_running; then
+        echo "$NAME running (pid $(cat "$PIDFILE"))"
+    else
+        echo "$NAME stopped"
+        return 3
+    fi
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop; sleep 1; start ;;
+    status) status ;;
+    *) echo "Usage: $0 {start|stop|restart|status}"; exit 2 ;;
+esac

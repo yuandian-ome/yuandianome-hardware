@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Runtime state (never commit board config/credentials)
+config.json
+state/
+logs/
+records/
+work/
+wifi/
+*.log
+*.pid
+*.tmp
+
+# Local test / IDE / OS artifacts
+.test_tmp/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

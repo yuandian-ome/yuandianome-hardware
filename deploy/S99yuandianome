@@ -1,0 +1,86 @@
+#!/bin/sh
+# Buildroot/SysV init script for the YuandianOme recorder service.
+
+NAME=yuandianome
+PYTHON=/usr/bin/python3
+APP=/yuandianome/app
+CONFIG=/yuandianome/config.json
+PIDFILE=/yuandianome/state/yuandianome.pid
+LOGFILE=/yuandianome/logs/service.log
+
+mkdir -p /yuandianome/state /yuandianome/logs /yuandianome/records /yuandianome/work
+
+is_running() {
+    [ -s "$PIDFILE" ] || return 1
+    kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+}
+
+start() {
+    if is_running; then
+        echo "$NAME already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    rm -f "$PIDFILE"
+    cd "$APP" || return 1
+    # S99luckfoxconfigload creates /dev/i2c-2 from the saved I2C2_M0 config.
+    # This script name sorts after it; the wait also covers slower boots.
+    n=0
+    while [ ! -e /dev/i2c-2 ] && [ "$n" -lt 100 ]; do
+        sleep 0.2
+        n=$((n + 1))
+    done
+    if [ ! -e /dev/i2c-2 ]; then
+        echo "$NAME: /dev/i2c-2 not available; check I2C2_M0 configuration" >> "$LOGFILE"
+        return 1
+    fi
+    PYTHONPATH="$APP" PYTHONUNBUFFERED=1 nohup "$PYTHON" -m yuandianome \
+        --config "$CONFIG" run >> "$LOGFILE" 2>&1 </dev/null &
+    pid=$!
+    echo "$pid" > "$PIDFILE"
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "$NAME started (pid $pid)"
+        return 0
+    fi
+    echo "$NAME failed to start; see $LOGFILE"
+    rm -f "$PIDFILE"
+    return 1
+}
+
+stop() {
+    if ! is_running; then
+        rm -f "$PIDFILE"
+        echo "$NAME not running"
+        return 0
+    fi
+    pid=$(cat "$PIDFILE")
+    kill -TERM "$pid" 2>/dev/null
+    n=0
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 100 ]; do
+        sleep 0.2
+        n=$((n + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "$NAME did not stop gracefully; SIGKILL"
+        kill -KILL "$pid" 2>/dev/null
+    fi
+    rm -f "$PIDFILE"
+    echo "$NAME stopped"
+}
+
+status() {
+    if is_running; then
+        echo "$NAME running (pid $(cat "$PIDFILE"))"
+    else
+        echo "$NAME stopped"
+        return 3
+    fi
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop; start ;;
+    status) status ;;
+    *) echo "Usage: $0 {start|stop|restart|status}"; exit 2 ;;
+esac

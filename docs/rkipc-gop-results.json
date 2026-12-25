@@ -1,0 +1,20 @@
+{
+  "date": "2026-12-24",
+  "board": "Luckfox Pico Ultra W (RV1106G3)",
+  "condition": "A+B deployed; real camera/microphone/mux; synthetic wall-paced 14mm->120mm->14mm distance input; /tmp only; t=0 is first raw threshold crossing",
+  "selected": {"stream": "video.0", "gop": 10, "fps": 25, "keyframe_interval_s": 0.4},
+  "files": {
+    "runtime": "/userdata/rkipc.ini",
+    "boot": "/oem/usr/share/rkipc-mis5001-500w.ini",
+    "backup": "/yuandianome/backup/rkipc-original-20261224/"
+  },
+  "measurements": [
+    {"gop": 50, "keyframe_interval_s": 2.0, "camera_ready_s": [2.714, 1.294, 2.160, 1.142, 2.050], "file_bytes": null},
+    {"gop": 25, "keyframe_interval_s": 1.0, "camera_ready_s": [1.197, 1.689, 1.282, 1.027, 1.585], "file_bytes": null},
+    {"gop": 10, "round": "selection", "keyframe_interval_s": 0.4, "camera_ready_s": [1.387, 1.086, 1.138, 1.077, 0.975], "file_bytes": [378788, 405484, 398600, 402119, 436930]},
+    {"gop": 5, "keyframe_interval_s": 0.2, "camera_ready_s": [0.834, 1.078, 0.880, 1.079, 0.970], "file_bytes": [728594, 719535, 733484, 700310, 727756]},
+    {"gop": 1, "keyframe_interval_s": 0.04, "camera_ready_s": [1.024, 0.823, 0.817, 0.833, 0.872], "file_bytes": [1882840, 1944413, 1994376, 1979173, 1955621]},
+    {"gop": 10, "round": "post-switch confirmation", "keyframe_interval_s": 0.4, "camera_ready_s": [1.446, 0.959, 1.077, 0.820, 1.124], "file_bytes": [374267, 470214, 448209, 459096, 431820]}
+  ],
+  "selected_summary": {"n": 10, "camera_ready_min_s": 0.820, "camera_ready_max_s": 1.446, "camera_ready_median_s": 1.0815, "camera_ready_mean_s": 1.109}
+}
