@@ -21,6 +21,26 @@ class DistanceReading:
     raw_status: int
     timestamp: float
     error: str | None = None
+    sensors: tuple["DistanceSensorSample", ...] = ()
+
+
+@dataclass(frozen=True)
+class DistanceSensorSample:
+    """One VL53L1X reading inside an aggregated distance reading.
+
+    ``DistanceReading.distance_mm`` is the value the door state machine
+    consumes.  The per-sensor fields are optional diagnostics used when more
+    than one sensor is attached on independent I²C buses.
+    """
+
+    name: str
+    bus_path: str
+    address: int
+    valid: bool
+    distance_mm: float | None
+    raw_status: int
+    error: str | None = None
+    baseline_mm: float | None = None
 
 
 class DistanceSource(Protocol):

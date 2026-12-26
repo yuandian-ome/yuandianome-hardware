@@ -137,6 +137,19 @@ class YuandianomeController:
             "distance_valid": False if self.last_reading is None else self.last_reading.valid,
             "distance_status": None if self.last_reading is None else self.last_reading.raw_status,
             "distance_error": None if self.last_reading is None else self.last_reading.error,
+            "distance_sensors": [
+                {
+                    "name": sample.name,
+                    "bus_path": sample.bus_path,
+                    "address": sample.address,
+                    "valid": sample.valid,
+                    "distance_mm": sample.distance_mm,
+                    "raw_status": sample.raw_status,
+                    "error": sample.error,
+                    "baseline_mm": sample.baseline_mm,
+                }
+                for sample in (getattr(self.last_reading, "sensors", ()) or ())
+            ],
             "last_median_mm": self.detector.last_median_mm,
             "last_event": self.last_event,
             "last_saved_path": self.last_saved_path,

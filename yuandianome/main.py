@@ -96,6 +96,9 @@ def cmd_run(cfg: AppConfig) -> int:
         else:
             baseline_mm = cfg.door.baseline_mm
             log.info("using fixed configured baseline=%.1fmm (auto_baseline=false)", baseline_mm)
+        finalize_baseline = getattr(distance, "finalize_baseline", None)
+        if callable(finalize_baseline):
+            finalize_baseline(baseline_mm, calibrated=cfg.door.auto_baseline)
         ctl = build_controller(cfg, manager, baseline_mm)
         manager.emit(Event(SERVICE_STARTED, time.monotonic(),
                            {"plugins": manager.active_ids()}))
@@ -155,6 +158,11 @@ def cmd_distance(cfg: AppConfig, seconds: float) -> int:
             print("%.3f valid=%s distance_mm=%s raw_status=%s%s" % (
                 time.monotonic(), r.valid, r.distance_mm, r.raw_status,
                 "" if r.error is None else " error=" + r.error), flush=True)
+            for sample in getattr(r, "sensors", ()) or ():
+                print("  %-8s bus=%s addr=0x%02x valid=%s distance_mm=%s raw_status=%s%s" % (
+                    sample.name, sample.bus_path, sample.address, sample.valid,
+                    sample.distance_mm, sample.raw_status,
+                    "" if sample.error is None else " error=" + sample.error), flush=True)
             time.sleep(cfg.runtime.sample_period_s)
     except PluginError as exc:
         print("error: %s" % exc, file=sys.stderr)
