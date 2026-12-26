@@ -22,9 +22,13 @@
 
 对应 WAV 同时保存在仓库 `deploy/sounds/`（部署副本在 `/yuandianome/sounds/`）。
 
-- `door_open.wav`：0.63 s，523.25 Hz → 783.99 Hz，上升两声“叮咚”
-- `door_closed.wav`：0.63 s，783.99 Hz → 523.25 Hz，下降两声“叮咚”
-- 16 kHz / 双声道 / S16_LE，15 ms 渐变，峰值 0.8 FS
+- `door_open.wav`：普通话女声 **“开门”**，约 0.89 s
+- `door_closed.wav`：普通话女声 **“关门”**，约 0.84 s
+- Windows SAPI `Microsoft Huihui Desktop`（zh-CN）生成，Rate -1；裁掉首尾多余静音、
+  峰值归一化到 0.9 FS 后转成 16 kHz / 双声道 / S16_LE。原合成音频用本机中文语音识别
+  验证识别为“开门”“关门”。
+- 原先的两声上升/下降音调 WAV 已保留在板端
+  `/yuandianome/backup/sounds-tone-original/`，可随时换回。
 
 ## 事件行为
 
@@ -54,14 +58,12 @@
 （插件每次事件会重新检查文件）。如果希望改事件映射/过滤，修改 `config.json` 后重启
 `S99yuandianome`。不要把 `DAC LINEOUT`/`DAC HPMIX` 调高，否则会越过当前 40% 音量上限。
 
-## 2026-12-26 用户试听反馈与 40% 复核
+## 2026-12-26 用户试听反馈、40% 音量与语音包
 
-- 用户反馈在 20% 时听到像一声“嘟”，要听清开门声，要求调到 40% 再试。
-- 已把 `apply_safe_speaker_volume()` 的 `DAC LINEOUT Volume` 从 6 改为 **12/30**
-  （40%，-21 dB），`DAC HPMIX` 保持 1（0 dB）。重启服务后 `amixer sget` 已确认
+- 用户反馈 20% 的双短音只像“嘟”的一声，要求调到 40%。已把
+  `apply_safe_speaker_volume()` 的 `DAC LINEOUT Volume` 从 6 改为 **12/30**
+  （40%，-21 dB），`DAC HPMIX` 保持 1（0 dB）。重启服务后确认显示
   `Mono: 12 [40%] [-21.00dB]`。
-- 已通过实际插件再次分别触发 `door.opened` → `door_open.wav`、`door.closed
-  reason=distance_returned` → `door_closed.wav`，两次 aplay 退出码均为 0。
-- 提示音仍是两短音设计：开门 523.25 Hz→783.99 Hz，关门 783.99 Hz→523.25 Hz，
-  各两个音之间隔 60 ms。若 40% 仍听成单声，需先排查是否有别的单频提示源，或把音色
-  改成更容易分辨的长音/语音包。
+- 用户随后明确想听人声“开门”“关门”，已将两个 WAV 替换为普通话语音包。
+- 新语音包已在 40% 下经 `speaker_alsa` 实际触发：`door.opened` → `door_open.wav`、
+  `door.closed reason=distance_returned` → `door_closed.wav`，两次 aplay 返回 0。
