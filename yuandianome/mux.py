@@ -24,7 +24,7 @@ class MediaFinalizer:
     def __init__(self, audio_rate: int = 16000, audio_channels: int = 2,
                  audio_warmup_s: float = 1.0, audio_bitrate: str = "64k",
                  ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
-                 mux_timeout_s: float = 60.0):
+                 mux_timeout_s: float = 60.0, audio_filter: str = ""):
         self.audio_rate = int(audio_rate)
         self.audio_channels = int(audio_channels)
         self.audio_warmup_s = float(audio_warmup_s)
@@ -32,10 +32,24 @@ class MediaFinalizer:
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
         self.mux_timeout_s = mux_timeout_s
+        # Optional trusted comma-separated FFmpeg audio filter chain (e.g.
+        # highpass,afftdn). It runs on the post-warmup mono audio before AAC.
+        self.audio_filter = str(audio_filter).strip()
 
     def _run(self, cmd: list[str], timeout: float = 60.0) -> subprocess.CompletedProcess:
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, timeout=timeout)
+
+    def _audio_chain(self, audio_input: int, warmup: float) -> str:
+        parts = ["pan=mono|c0=c0"]
+        if warmup > 0:
+            parts.append("atrim=start=%.3f" % warmup)
+        parts.append("asetpts=PTS-STARTPTS")
+        if self.audio_filter:
+            parts.append(self.audio_filter)
+        if warmup > 0:
+            parts.append("adelay=%d:all=1" % int(round(warmup * 1000)))
+        return "[%d:a]%s[a]" % (audio_input, ",".join(parts))
 
     def probe(self, path: Path) -> dict:
         cp = self._run([self.ffprobe, "-v", "error", "-print_format", "json",
@@ -73,13 +87,7 @@ class MediaFinalizer:
                     "-ac", str(self.audio_channels), "-i", str(audio)]
         audio_input = 1 if have_video else 0
         if have_audio:
-            delay_ms = int(round(warmup * 1000))
-            if warmup > 0:
-                chain = ("[%d:a]pan=mono|c0=c0,atrim=start=%.3f,asetpts=PTS-STARTPTS,"
-                         "adelay=%d:all=1[a]") % (audio_input, warmup, delay_ms)
-            else:
-                chain = "[%d:a]pan=mono|c0=c0,asetpts=PTS-STARTPTS[a]" % audio_input
-            cmd += ["-filter_complex", chain]
+            cmd += ["-filter_complex", self._audio_chain(audio_input, warmup)]
         if have_video:
             cmd += ["-map", "0:v:0", "-c:v", "copy", "-tag:v", "hvc1"]
             if have_audio:

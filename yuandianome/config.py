@@ -121,6 +121,7 @@ class FinalizeSettings:
     audio_warmup_s: float = 1.0
     audio_bitrate: str = "64k"
     mux_timeout_s: float = 60.0
+    audio_filter: str = ""
 
     @classmethod
     def from_dict(cls, d: dict):

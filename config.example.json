@@ -125,7 +125,8 @@
   "finalize": {
     "audio_warmup_s": 1.0,
     "audio_bitrate": "64k",
-    "mux_timeout_s": 60.0
+    "mux_timeout_s": 60.0,
+    "audio_filter": ""
   },
   "storage": {
     "records_dir": "/yuandianome/records",

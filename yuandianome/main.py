@@ -46,7 +46,8 @@ def build_controller(cfg: AppConfig, manager: PluginManager,
     microphone = manager.require("microphone")
     finalizer = MediaFinalizer(int(microphone.sample_rate), int(microphone.channels),
                                cfg.finalize.audio_warmup_s, cfg.finalize.audio_bitrate,
-                               mux_timeout_s=cfg.finalize.mux_timeout_s)
+                               mux_timeout_s=cfg.finalize.mux_timeout_s,
+                               audio_filter=cfg.finalize.audio_filter)
     store = FileStore(cfg.storage.records_dir, cfg.storage.work_dir,
                       cfg.storage.quota_bytes)
     detector = DoorStateMachine(
