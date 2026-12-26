@@ -105,8 +105,9 @@
         "device": "hw:0,0",
         "sounds": {
           "door.opened": "/yuandianome/sounds/door_open.wav",
-          "session.saved": "/yuandianome/sounds/saved.wav"
-        }
+          "door.closed": "/yuandianome/sounds/door_closed.wav"
+        },
+        "when": {"door.closed": {"reason": "distance_returned"}}
       }
     }
   ],

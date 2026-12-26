@@ -36,8 +36,11 @@ DEFAULT_SPEAKER_SETTINGS = {
     "aplay": "aplay", "device": "hw:0,0",
     "sounds": {
         "door.opened": "/yuandianome/sounds/door_open.wav",
-        "session.saved": "/yuandianome/sounds/saved.wav",
+        "door.closed": "/yuandianome/sounds/door_closed.wav",
     },
+    # A forced max_record_s stop also emits door.closed; only chime for a
+    # real distance-returned close.
+    "when": {"door.closed": {"reason": "distance_returned"}},
 }
 DEFAULT_UPLOAD_SETTINGS = {
     "url": "", "headers": {}, "timeout_s": 30.0, "chunk_bytes": 65536,

@@ -196,6 +196,44 @@ class SpeakerPluginTests(unittest.TestCase):
             plugin.on_event(Event("session.saved", 1.0, {}))
         p.assert_not_called()
 
+    def test_default_speaker_mapping_has_distinct_open_and_close_prompts(self):
+        from yuandianome.config import DEFAULT_SPEAKER_SETTINGS
+
+        sounds = DEFAULT_SPEAKER_SETTINGS["sounds"]
+        self.assertEqual(set(sounds), {"door.opened", "door.closed"})
+        self.assertTrue(sounds["door.opened"].endswith("/door_open.wav"))
+        self.assertTrue(sounds["door.closed"].endswith("/door_closed.wav"))
+        self.assertNotEqual(sounds["door.opened"], sounds["door.closed"])
+        self.assertEqual(DEFAULT_SPEAKER_SETTINGS["when"],
+                         {"door.closed": {"reason": "distance_returned"}})
+        for path in sounds.values():
+            self.assertTrue((Path(__file__).resolve().parent.parent /
+                             "deploy" / "sounds" / Path(path).name).is_file())
+
+    def test_close_chime_only_plays_for_real_door_close(self):
+        d = _TMP / ("speaker_" + uuid.uuid4().hex)
+        d.mkdir()
+        try:
+            wav = d / "closed.wav"
+            wav.write_bytes(b"RIFF")
+            plugin = AlsaSpeakerPlugin({
+                "sounds": {"door.closed": str(wav)},
+                "when": {"door.closed": {"reason": "distance_returned"}},
+            })
+            proc = DummyProc()
+            with patch("yuandianome.plugins.speaker_alsa.subprocess.Popen",
+                       return_value=proc) as p:
+                plugin.on_event(Event("door.closed", 1.0, {"reason": "max_record_s"}))
+                plugin.on_event(Event("door.closed", 2.0, {"reason": "service_shutdown"}))
+                p.assert_not_called()
+                plugin.on_event(Event("door.closed", 3.0, {"reason": "distance_returned"}))
+                p.assert_called_once_with(
+                    ["aplay", "-q", "-D", "hw:0,0", str(wav)],
+                    stdout=-3, stderr=-3)
+            plugin.shutdown()
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

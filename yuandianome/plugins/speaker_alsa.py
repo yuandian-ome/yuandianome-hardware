@@ -31,6 +31,14 @@ class AlsaSpeakerPlugin(Plugin):
         if not isinstance(sounds, dict):
             raise ValueError("speaker_alsa settings.sounds must be an object mapping event→wav")
         self.sounds = {str(name): str(path) for name, path in sounds.items()}
+        when = s.get("when", {})
+        if not isinstance(when, dict):
+            raise ValueError("speaker_alsa settings.when must map event names to data filters")
+        self.when = {
+            str(name): {str(key): value for key, value in filters.items()}
+            for name, filters in when.items()
+            if isinstance(filters, dict)
+        }
         self._proc = None
         self._warned_missing: set[str] = set()
 
@@ -45,6 +53,11 @@ class AlsaSpeakerPlugin(Plugin):
     def on_event(self, event: Event) -> None:
         sound = self.sounds.get(event.name)
         if not sound:
+            return
+        required = self.when.get(event.name, {})
+        if any(event.data.get(key) != value for key, value in required.items()):
+            log.debug("speaker_alsa skipped %s: event data does not match %s",
+                      event.name, required)
             return
         if not Path(sound).is_file():
             if sound not in self._warned_missing:

@@ -35,7 +35,8 @@
   - 784 Hz 窗口相对邻域噪声约 **+20~23 dB**
   - 可确认喇叭实际输出测试提示音（只做相对比较，不是绝对声压校准）
 - 测试结束后服务已恢复并重新校准：left 基线 10 mm、right 基线 23 mm，两路 valid，
-  状态 closed；`speaker_alsa` 插件仍 disabled，正式提示音尚未配置/启用。
+状态 closed；本次硬件测试时 `speaker_alsa` 仍 disabled。之后同日已完成开门/关门提示音
+配置与启用，见 [speaker-prompts.md](speaker-prompts.md)。
 
 注意：以上只证明当前板、当前喇叭、当前 20% 设置的低音量提示音正常；不替代扬声器长期
 连续工作、固定安装或更大音量的验收。
