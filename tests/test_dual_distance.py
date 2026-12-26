@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import patch
 
+from yuandianome.door import DoorState, DoorStateMachine
 from yuandianome.interfaces import DistanceReading
 from yuandianome.plugins.distance_vl53l1x import VL53L1XPlugin
 
@@ -116,6 +117,55 @@ class DualDistanceTests(unittest.TestCase):
         plugin.finalize_baseline(14, calibrated=False)
         self.assertEqual(plugin._baselines, (14.0, 14.0))
         self.assertEqual(plugin.read().distance_mm, 30)
+        plugin.shutdown()
+
+    def test_either_door_opens_and_only_both_closed_stops_the_one_session(self):
+        FakeSource.values.update({"/dev/i2c-2": (True, 10), "/dev/i2c-1": (True, 20)})
+        plugin = VL53L1XPlugin({"devices": [
+            {"name": "left", "bus_path": "/dev/i2c-2", "address": 41},
+            {"name": "right", "bus_path": "/dev/i2c-1", "address": 41},
+        ]})
+        for _ in range(3):
+            plugin.read()
+        plugin.finalize_baseline(20)
+        detector = DoorStateMachine(baseline_mm=20, open_delta_mm=60,
+                                    close_delta_mm=30, open_hold_s=0.2,
+                                    close_hold_s=0.2, window_samples=3)
+
+        def feed(left, right, start, count=12):
+            FakeSource.values["/dev/i2c-2"] = (True, left)
+            FakeSource.values["/dev/i2c-1"] = (True, right)
+            events = []
+            now = start
+            for _ in range(count):
+                event = detector.update(plugin.read(), now)
+                if event is not None:
+                    events.append(event.kind)
+                now += 0.1
+            return events, now
+
+        events, t = feed(10, 20, 0.0, 4)
+        self.assertEqual(events, [])
+
+        # Only the left door opens: one session starts.
+        events, t = feed(71, 20, t)
+        self.assertEqual(events, ["opened"])
+        self.assertEqual(detector.state, DoorState.OPEN)
+
+        # The other door opens while the first is already open: no new event.
+        events, t = feed(71, 90, t)
+        self.assertEqual(events, [])
+        self.assertEqual(detector.state, DoorState.OPEN)
+
+        # The first door closes while the second is still open: keep recording.
+        events, t = feed(10, 90, t)
+        self.assertEqual(events, [])
+        self.assertEqual(detector.state, DoorState.OPEN)
+
+        # Only when both doors are closed does the one session finish.
+        events, t = feed(10, 20, t)
+        self.assertEqual(events, ["closed"])
+        self.assertEqual(detector.state, DoorState.CLOSED)
         plugin.shutdown()
 
 

@@ -64,3 +64,18 @@ tail -n 40 /yuandianome/logs/service.log
 
 当前（只接左侧）状态：left valid=true distance_mm 约 7–10 mm；right invalid（0x29 暂无应答），
 baseline_mm=null。等第二只接线出现 `0x29` 后再重启取证。
+
+## 双开门行为（2026-12-26 接线后复核）
+
+- 两路实测都在线：`left` `/dev/i2c-2` 0x29（基线 9 mm）、`right` `/dev/i2c-1` 0x29（基线 23 mm）。
+  `distance_mm` 是合成量：`23 + max(left-9, right-23)`。
+- 任一扇门相对各自基线的原始读数越过 `baseline+60mm`（左侧约 69 mm、右侧约 83 mm）即
+  后台预启动，经 5 点中位 + 0.6 秒确认后发**一次** `door.opened`；live_push 只启动一次 FFmpeg。
+- 已开着一扇门时，另一扇再开不会改变 `detector.state=OPEN`，不会发第二次 `door.opened`，
+  因此不会重启录制、不会中断 live_push。
+- 先打开的门关闭、另一扇仍开：合成量仍高于阈值，保持同一个 session。
+- 仅当两只传感器的合成量都回到关闭范围（`≤23+30=53mm`）并保持 1.2 秒，才发 `door.closed`，
+  结束视频流和会话。`tests/test_dual_distance.py` 已覆盖这一序列（left开→right也开→left关→都关）。
+- 现有 `runtime.max_record_s=180` 安全上限仍保留：若任一门持续开超过 180 秒，会按原设计
+  强制收尾并进入 LATCHED（之后要等两路回到关闭范围才重新允许触发）。若要求“只要任一
+  门开着就无限录/推流”，需要另行关闭这个上限。
