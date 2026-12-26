@@ -46,9 +46,10 @@
 ## 音量保护
 
 - `deploy/S99yuandianome` 的 `apply_safe_speaker_volume()` 在每次服务启动时设置：
-  `DAC LINEOUT Volume=18/30 (60%, -12 dB)`、`DAC HPMIX Volume=1 (0 dB)`。
-  （依次按用户要求 20% → 40% → 60% 调整；`DAC HPMIX` 不升到 +6 dB 的档。）
-- 服务重启后 `amixer sget` 显示 `[60%] [-12.00dB]`。
+  `DAC LINEOUT Volume=30/30 (100%, +6 dB)`、`DAC HPMIX Volume=1 (0 dB)`。
+  （依次按用户要求 20% → 40% → 60% → 100% 调整；`DAC HPMIX` 保持标准
+  0 dB 档，不使用额外 +6 dB 的 2 档。）
+- 服务启动时 `amixer sget` 显示 `[100%] [+6.00dB]`。
 - 原厂开机试音 WAV 已改名禁用并备份；不会以原 volume 50 自动响。
 - 已用该配置实际调用插件：`door.opened` → `door_open.wav` 返回 0；
   `door.closed reason=max_record_s` 不启动新 aplay；`door.closed reason=distance_returned`
@@ -58,7 +59,8 @@
 
 直接替换 `/yuandianome/sounds/` 下两个同名 WAV 并保持文件可读即可；不需要改代码或重启服务
 （插件每次事件会重新检查文件）。如果希望改事件映射/过滤，修改 `config.json` 后重启
-`S99yuandianome`。不要把 `DAC LINEOUT`/`DAC HPMIX` 调高，否则会越过当前 60% 音量上限。
+`S99yuandianome`。当前主音量已是 100%，如需再大只能使用 `DAC HPMIX=2`（额外 +6 dB），
+但那不是这次要求的“主音量 100%”。
 
 ## 2026-12-26 用户试听反馈、40% 音量与语音包
 
@@ -74,7 +76,7 @@
 
 - 按用户最新要求，把措辞改为 **“已开门” / “已关门”**；输出 WAV 仍为
   `door_open.wav` / `door_closed.wav`，事件映射与 `door.closed` 的 reason 过滤不变。
-- 音量保持用户同意的 `DAC LINEOUT Volume=18/30 (60%, -12 dB)`，`DAC HPMIX=1 (0 dB)`；
-  当前未重启整板，服务仍为 running，状态 closed，混音器仍显示 `[60%] [-12.00dB]`。
+- 音量按用户随后要求从 60% 提高到 **`DAC LINEOUT Volume=30/30 (100%, +6 dB)`**，
+  `DAC HPMIX` 仍为 1（0 dB）；当前服务仍为 running。
 - 已通过实际插件再次播放两条新语音，`aplay` 均返回 0；语音时长约 0.89 s / 0.88 s，
   短于最短约 1.7 s 的开→关事件间隔，不会因上一句还在播放而使下一次关门提示被跳过。

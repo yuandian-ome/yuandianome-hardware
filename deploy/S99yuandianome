@@ -15,12 +15,11 @@ is_running() {
     kill -0 "$(cat "$PIDFILE")" 2>/dev/null
 }
 
-# Keep the speaker below the user-approved 60% cap even after an ALSA
-# reset/reboot.  ACODEC LINEOUT raw 18/30 is -12 dB; HPMIX 1 is its 0 dB
-# pre-gain (the other valid value, 2, would add +6 dB).
+# User asked for the full speaker volume to test audibility.  ACODEC LINEOUT
+# raw 30/30 is +6 dB; HPMIX stays at its standard 0 dB pre-gain.
 apply_safe_speaker_volume() {
     amixer -c 0 cset name='DAC HPMIX Volume' 1 >/dev/null 2>&1 || true
-    amixer -c 0 cset name='DAC LINEOUT Volume' 18 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='DAC LINEOUT Volume' 30 >/dev/null 2>&1 || true
 }
 
 start() {
