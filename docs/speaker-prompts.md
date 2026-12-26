@@ -22,16 +22,14 @@
 
 对应 WAV 同时保存在仓库 `deploy/sounds/`（部署副本在 `/yuandianome/sounds/`）。
 
-- `door_open.wav`：普通话女声 **“门已开”**，约 1.57 s
-- `door_closed.wav`：普通话女声 **“门已关”**，约 1.54 s
-- Windows SAPI `Microsoft Huihui Desktop`（zh-CN）通过 SSML 生成：在“门”和“已开/已关”
-  之间加 120 ms 停顿、语速 slow，让短句更清楚；裁掉首尾多余静音后转成
-  16 kHz / 双声道 / S16_LE。原始合成音频用本机中文语音识别验证，识别为“门一开”
-  （同音）/“门已关”。
-- 上一版“开门”/“关门”语音包保留在板端
+- `door_open.wav`：普通话女声 **“已开门”**，约 0.885 s
+- `door_closed.wav`：普通话女声 **“已关门”**，约 0.882 s
+- Windows SAPI `Microsoft Huihui Desktop`（zh-CN），Rate -1；裁掉首尾多余静音后
+  转成 16 kHz / 双声道 / S16_LE。原始合成音频用本机中文语音识别验证，识别为
+  “一开门”（同音）/“已关门”。
+- 历史备用：上一版“门已开”/“门已关”在
+  `/yuandianome/backup/sounds-voice-menyikai-menyiguan/`；“开门”/“关门”在
   `/yuandianome/backup/sounds-voice-kaimen-guanmen/`；最初的两声音调在
-  `/yuandianome/backup/sounds-tone-original/`。
-- 原先的两声上升/下降音调 WAV 已保留在板端
   `/yuandianome/backup/sounds-tone-original/`，可随时换回。
 
 ## 事件行为
@@ -72,12 +70,11 @@
 - 新语音包已在 40% 下经 `speaker_alsa` 实际触发：`door.opened` → `door_open.wav`、
   `door.closed reason=distance_returned` → `door_closed.wav`，两次 aplay 返回 0。
 
-## 2026-12-26 最新：门已开 / 门已关，音量 60%
+## 2026-12-26 最新：已开门 / 已关门，音量 60%
 
-- 按用户最新要求，把措辞改为 **“门已开” / “门已关”**；输出 WAV 仍为
+- 按用户最新要求，把措辞改为 **“已开门” / “已关门”**；输出 WAV 仍为
   `door_open.wav` / `door_closed.wav`，事件映射与 `door.closed` 的 reason 过滤不变。
-- 音量改到 `DAC LINEOUT Volume=18/30 (60%, -12 dB)`，`DAC HPMIX=1 (0 dB)`；
-  已重启服务并确认显示 `[60%] [-12.00dB]`。
-- 已通过实际插件再次播放两条新语音，`aplay` 均返回 0；语音时长约 1.57 s / 1.54 s，
-  短于最短约 1.7 s 的开→关事件间隔（开门事件后 5 点窗口 + 1.2 s 保持），不会因
-  上一句还在播放而使正常的首次关门提示被跳过。
+- 音量保持用户同意的 `DAC LINEOUT Volume=18/30 (60%, -12 dB)`，`DAC HPMIX=1 (0 dB)`；
+  当前未重启整板，服务仍为 running，状态 closed，混音器仍显示 `[60%] [-12.00dB]`。
+- 已通过实际插件再次播放两条新语音，`aplay` 均返回 0；语音时长约 0.89 s / 0.88 s，
+  短于最短约 1.7 s 的开→关事件间隔，不会因上一句还在播放而使下一次关门提示被跳过。
