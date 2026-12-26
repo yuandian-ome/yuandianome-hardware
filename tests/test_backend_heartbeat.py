@@ -20,10 +20,11 @@ class RecordingServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, status=200, response_code=0):
+    def __init__(self, status=200, response_code=0, response_data=None):
         super().__init__(("127.0.0.1", 0), HeartbeatHandler)
         self.status = status
         self.response_code = response_code
+        self.response_data = response_data
         self.records = []
         self.lock = threading.Lock()
 
@@ -39,7 +40,8 @@ class HeartbeatHandler(BaseHTTPRequestHandler):
                 "body": raw,
             })
         message = "设备不存在" if self.server.response_code else ""
-        payload = json.dumps({"code": self.server.response_code, "msg": message, "data": None}).encode("utf-8")
+        payload = json.dumps({"code": self.server.response_code, "msg": message,
+                              "data": self.server.response_data}).encode("utf-8")
         self.send_response(self.server.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -69,8 +71,9 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
             except OSError:
                 pass
 
-    def serve(self, status=200, response_code=0):
-        server = RecordingServer(status=status, response_code=response_code)
+    def serve(self, status=200, response_code=0, response_data=None):
+        server = RecordingServer(status=status, response_code=response_code,
+                                 response_data=response_data)
         self.servers.append(server)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -79,8 +82,8 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
     def make_plugin(self, server, **overrides):
         settings = {
             "url": "http://127.0.0.1:%d/app-api/ome/device/events" % server.server_address[1],
-            "device_sn": "0123456789abcdef",
-            "secret": "test-secret",
+            "device_sn": "be9045c51a6fdca2",
+            "secret": "local-dev-secret",
             "tenant_id": "1",
             "interval_s": 0.05,
             "timeout_s": 1.0,
@@ -115,21 +118,21 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
                 record = server.records[0]
             self.assertEqual(record["path"], "/app-api/ome/device/events")
             headers = {key.lower(): value for key, value in record["headers"].items()}
-            self.assertEqual(headers.get("x-ome-device-secret"), "test-secret")
+            self.assertEqual(headers.get("x-ome-device-secret"), "local-dev-secret")
             self.assertEqual(headers.get("tenant-id"), "1")
             payload = json.loads(record["body"].decode("utf-8"))
-            self.assertEqual(payload["deviceSn"], "0123456789abcdef")
+            self.assertEqual(payload["deviceSn"], "be9045c51a6fdca2")
             self.assertNotIn("deviceId", payload)
             self.assertEqual(payload["type"], "heartbeat")
             self.assertEqual(payload["zone"], "cold_front")
             self.assertEqual(payload["power"], "wall_usb")
             self.assertEqual(payload["firmware"], "test-firmware")
             self.assertEqual(payload["signal"], -50)
-            self.assertTrue(payload["eventId"].startswith("heartbeat-0123456789abcdef-"))
+            self.assertTrue(payload["eventId"].startswith("heartbeat-be9045c51a6fdca2-"))
             self.assertRegex(payload["deviceTime"], r"^\d{4}-\d{2}-\d{2}T.*Z$")
             self.assertNotIn("secret", payload)
             status = json.loads(self.tmp_path.read_text(encoding="utf-8"))
-            self.assertEqual(status["device_sn"], "0123456789abcdef")
+            self.assertEqual(status["device_sn"], "be9045c51a6fdca2")
             self.assertEqual(status["last_result"], "ok")
             self.assertIsNotNone(status["last_ok_epoch"])
         finally:
@@ -138,16 +141,16 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
 
     def test_board_serial_reader_handles_device_tree_nul(self):
         serial_file = _TMP / ("serial-%s" % uuid.uuid4().hex)
-        serial_file.write_bytes(b"0123456789abcdef\x00")
+        serial_file.write_bytes(b"be9045c51a6fdca2\x00")
         try:
-            self.assertEqual(read_board_serial([str(serial_file)]), "0123456789abcdef")
+            self.assertEqual(read_board_serial([str(serial_file)]), "be9045c51a6fdca2")
             self.assertEqual(read_board_serial([str(serial_file) + ".missing"]), "")
         finally:
             serial_file.unlink()
 
     def test_iw_signal_parser(self):
         self.assertEqual(parse_iw_signal("Connected to aa:bb:cc:dd:ee:ff (on wlan0)\n"
-                                         "\tSSID: DemoWiFi\n\tsignal: -50 dBm\n"), -50)
+                                         "\tSSID: 1603\n\tsignal: -50 dBm\n"), -50)
         self.assertEqual(parse_iw_signal("Not connected."), None)
         self.assertEqual(parse_iw_signal(""), None)
 
@@ -214,6 +217,65 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertFalse(plugin._was_bound)
                 self.assertFalse(plugin._unbind_reset_done)
+            finally:
+                plugin.shutdown()
+
+    def test_new_release_id_resets_without_successful_heartbeat_then_does_not_loop(self):
+        """The add-then-unbind-before-first-heartbeat race seen on the real board."""
+        server = self.serve(response_code=1020001005, response_data={"releaseId": 2})
+        plugin = self.make_plugin(server, interval_s=0.05, retry_base_s=0.05, retry_max_s=0.1)
+        plugin._read_wifi_signal = lambda: None
+        # Simulate the state after a previous admin-delete reset: never had a
+        # successful heartbeat since that reset, same reset flag already used.
+        plugin._was_bound = False
+        plugin._unbind_reset_done = True
+        plugin._handled_release_id = "1"
+        calls = []
+
+        class Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            return Done()
+
+        with patch("yuandianome.plugins.heartbeat_http.subprocess.run", side_effect=fake_run):
+            plugin.startup()
+            try:
+                self.assertTrue(self.wait_for_records(server, 3))
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and not calls:
+                    time.sleep(0.01)
+                time.sleep(0.2)
+                reset_calls = [c for c in calls if "yuandianome.wifi_provision" in c]
+                restart_calls = [c for c in calls if c and c[0] == "/etc/init.d/S99zwifimgr"]
+                self.assertEqual(len(reset_calls), 1, calls)
+                self.assertEqual(len(restart_calls), 1, calls)
+                self.assertEqual(plugin._handled_release_id, "2")
+                self.assertFalse(plugin._was_bound)
+                saved = json.loads((Path(str(self.tmp_path) + ".bound")).read_text(encoding="utf-8"))
+                self.assertEqual(saved.get("handled_release_id"), "2")
+                self.assertFalse(saved.get("was_bound"))
+            finally:
+                plugin.shutdown()
+
+    def test_same_release_id_after_reset_does_not_repeat_reset(self):
+        server = self.serve(response_code=1020001005, response_data={"releaseId": 2})
+        plugin = self.make_plugin(server, interval_s=0.05, retry_base_s=0.05, retry_max_s=0.1)
+        plugin._read_wifi_signal = lambda: None
+        plugin._was_bound = False
+        plugin._handled_release_id = "2"
+        plugin._unbind_reset_done = True
+        calls = []
+        with patch("yuandianome.plugins.heartbeat_http.subprocess.run",
+                   side_effect=lambda cmd, *a, **k: calls.append(cmd)):
+            plugin.startup()
+            try:
+                self.assertTrue(self.wait_for_records(server, 2))
+                time.sleep(0.1)
+                self.assertEqual(calls, [])
             finally:
                 plugin.shutdown()
 

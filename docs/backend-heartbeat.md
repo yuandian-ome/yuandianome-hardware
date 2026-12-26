@@ -52,7 +52,7 @@
 |---|---|---|
 | `0` | 成功 | 标记 `was_bound=true`，清除退避；周期继续 |
 | `1020001000` | 设备不存在 | 只记失败/退避，**不**重置 WiFi（清库/回滚/租户不一致等可能返回此码） |
-| `1020001005` | 设备已解绑，请重新配网 | 若 `was_bound=true`，执行一次 WiFi 重置回 AP |
+| `1020001005` | 设备已解绑，请重新配网 | `was_bound=true` 或收到新的 `releaseId` 时，执行一次 WiFi 重置回 AP |
 
 ### 解绑后自动回配网 AP
 
@@ -61,14 +61,20 @@
 1. 用户主动解绑、管理员删除设备/用户（级联）、管理员修改或清空 SN、把状态置为 `unbound`/`revoked`
    → 服务端写入 `ome_device_release` 释放记录（服务端实现）。
 2. 心跳查不到 bound 设备时，若命中该 SN 的释放记录，回 `1020001005`；否则回通用的 `1020001000`。
-3. 板端收到 `1020001005` 且 `was_bound=true` 时：
+   错误回包带 `data.releaseId`（对应 `ome_device_release.id` 最新一条），用于区分多次解绑。
+3. 板端收到 `1020001005` 且 `was_bound=true`，或者 `releaseId` 是本地从未处理过的新值时：
    - `python3 -m yuandianome.wifi_provision reset`（清 saved.conf 等 WiFi 凭据）
    - `/etc/init.d/S99zwifimgr restart`（重启 WiFi 管理器，进入 `YuanDianOme-<MAC后4位>` 开放配网 AP）
 4. 同一 SN 重新添加设备后清除释放记录；重新绑定成功并有一次心跳，`was_bound` 恢复 true。
+5. 板端在 `heartbeat-bound.json` 持久化最后处理过的 `handled_release_id`。同一条 release 在重置
+   并重新配网后再次遇到时不重复清 WiFi，避免配网循环；下一次用户解绑会生成新的
+   `releaseId`，即使上一次重置后还没有心跳成功，也能立即再次回 AP。
 
-防误触发：`heartbeat-bound.json` 持久化 `was_bound`（曾成功绑定）。首次配网完成但还没在 App
-“添加设备”时收到 `1020001005` 也不会清掉刚配好的 WiFi。`online` 的首次置位/120 秒无心跳
-自动离线属于服务端逻辑，不在本仓库。
+防误触发：`heartbeat-bound.json` 持久化 `was_bound`（曾成功绑定）与 `handled_release_id`。
+首次配网完成但还没在 App “添加设备”时收到旧 release 的 `1020001005` 不会重复清掉刚配好的
+WiFi。**2026-12-26 修复的边界**：用户在 App 添加设备后、首次成功心跳到达前又主动解绑时，
+`was_bound` 仍为 false；旧逻辑因此不重置。现在改成识别新的 `releaseId` 即使未成功心跳也
+重置，并记住已处理的 id。`online` 的首次置位/120 秒无心跳自动离线属于服务端逻辑，不在本仓库。
 
 ## 配置与状态文件
 

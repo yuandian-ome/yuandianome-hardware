@@ -37,9 +37,10 @@ def parse_iw_signal(output: str):
 
 
 class BackendApiError(RuntimeError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, data=None):
         self.code = code
         self.message = message
+        self.data = data if isinstance(data, dict) else {}
         super().__init__("backend error code=%s msg=%s" % (code, message))
 
 
@@ -68,6 +69,7 @@ class HeartbeatHttpPlugin(Plugin):
         self.battery = int(battery) if battery is not None else None
         self.status_path = Path(s.get("status_path", "/yuandianome/state/heartbeat-status.json"))
         self.bound_state_path = Path(s.get("bound_state_path", "/yuandianome/state/heartbeat-bound.json"))
+        self._handled_release_id: str | None = None
         self._was_bound = self._load_bound_state()
         self.headers = {
             "Accept": "application/json",
@@ -116,15 +118,20 @@ class HeartbeatHttpPlugin(Plugin):
     def _load_bound_state(self) -> bool:
         try:
             data = json.loads(self.bound_state_path.read_text(encoding="utf-8"))
+            self._handled_release_id = (
+                str(data.get("handled_release_id")) if data.get("handled_release_id") not in (None, "") else None)
             return bool(data.get("was_bound")) and str(data.get("device_sn") or "") == self.device_sn
         except (OSError, ValueError):
+            self._handled_release_id = None
             return False
 
     def _save_bound_state(self, was_bound: bool) -> None:
         try:
             self.bound_state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.bound_state_path.with_name(self.bound_state_path.name + ".tmp")
-            payload = {"device_sn": self.device_sn, "was_bound": bool(was_bound), "updated_epoch": time.time()}
+            payload = {"device_sn": self.device_sn, "was_bound": bool(was_bound),
+                       "handled_release_id": self._handled_release_id,
+                       "updated_epoch": time.time()}
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self.bound_state_path)
         except OSError as exc:
@@ -190,7 +197,7 @@ class HeartbeatHttpPlugin(Plugin):
         except (UnicodeDecodeError, ValueError) as exc:
             raise RuntimeError("backend returned non-JSON response: %s" % exc)
         if isinstance(data, dict) and data.get("code") not in (None, 0):
-            raise BackendApiError(data.get("code"), data.get("msg", ""))
+            raise BackendApiError(data.get("code"), data.get("msg", ""), data.get("data"))
 
     def _reset_wifi_for_unbind(self) -> bool:
         """After unbind the board SN no longer maps to a bound device.
@@ -255,13 +262,28 @@ class HeartbeatHttpPlugin(Plugin):
                 self._post(self._heartbeat_payload())
             except Exception as exc:
                 if isinstance(exc, BackendApiError) and str(exc.code) == str(DEVICE_RELEASED_CODE):
-                    # Only reset after this SN has previously been bound. During
-                    # first-time setup the board reaches the backend before the
-                    # app has created the device record; that must NOT wipe the
-                    # just-provisioned WiFi.
-                    if self._was_bound and self._reset_wifi_for_unbind():
-                        self._was_bound = False
-                        self._save_bound_state(False)
+                    release_value = (exc.data or {}).get("releaseId")
+                    release_id = None if release_value in (None, "") else str(release_value)
+                    # Normally only reset after a successful heartbeat has marked
+                    # this SN as bound (prevents wiping first-time setup WiFi).
+                    # However, a new releaseId means the backend has a new unbind
+                    # operation for the active device. It must reset even if the
+                    # user unbound again before the first heartbeat arrived.
+                    # The same releaseId is ignored after our reset, so repeated
+                    # heartbeats while the user re-provisions cannot loop reset.
+                    already_handled = release_id is not None and release_id == self._handled_release_id
+                    should_reset = not already_handled and (self._was_bound or release_id is not None)
+                    if should_reset:
+                        if release_id is not None and self._unbind_reset_done:
+                            # Previous reset was for an older release; allow a
+                            # new releaseId even without a successful heartbeat
+                            # between the two unbind operations.
+                            self._unbind_reset_done = False
+                        if self._reset_wifi_for_unbind():
+                            if release_id is not None:
+                                self._handled_release_id = release_id
+                            self._was_bound = False
+                            self._save_bound_state(False)
                 failures += 1
                 self._failures = failures
                 self._last_result = "error"

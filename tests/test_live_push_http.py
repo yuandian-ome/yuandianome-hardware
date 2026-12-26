@@ -49,6 +49,7 @@ class ChunkedRecordingServer(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), ChunkedHandler)
         self.put_started = threading.Event()
+        self.put_data = threading.Event()
         self.put_done = threading.Event()
         self.requests = []
         self.response_body = {"code": 200, "data": {"file": "testsn/2026-12-25/test-session.ts"}}
@@ -79,6 +80,7 @@ class ChunkedHandler(BaseHTTPRequestHandler):
                     break
                 chunks.append(self.rfile.read(size))
                 self.rfile.read(2)
+                server.put_data.set()
         body = b"".join(chunks)
         parsed = urlsplit(self.path)
         server.requests.append({
@@ -166,7 +168,7 @@ class LivePushHttpPluginTests(unittest.TestCase):
         self.plugin.startup()
         self.plugin.on_event(Event(DOOR_OPENED, time.monotonic(), {"session_id": "fail-session"}))
         self.assertTrue(self.server.put_started.wait(4))
-        time.sleep(0.1)
+        self.assertTrue(self.server.put_data.wait(4), "fake FFmpeg produced no chunks before failure")
         self.plugin.on_event(Event(SESSION_FAILED, time.monotonic(), {"session_id": "fail-session"}))
         self.assertTrue(self.server.put_done.wait(5))
         self.assertTrue(self.wait_until(lambda: not self.plugin._sessions))
