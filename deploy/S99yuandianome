@@ -15,6 +15,14 @@ is_running() {
     kill -0 "$(cat "$PIDFILE")" 2>/dev/null
 }
 
+# Keep the speaker below one fifth of its maximum setting even after an ALSA
+# reset/reboot.  ACODEC LINEOUT raw 6/30 is -30 dB; HPMIX 1 is its 0 dB
+# pre-gain (the other valid value, 2, would add +6 dB).
+apply_safe_speaker_volume() {
+    amixer -c 0 cset name='DAC HPMIX Volume' 1 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='DAC LINEOUT Volume' 6 >/dev/null 2>&1 || true
+}
+
 start() {
     if is_running; then
         echo "$NAME already running (pid $(cat "$PIDFILE"))"
@@ -33,6 +41,7 @@ start() {
         echo "$NAME: /dev/i2c-2 not available; check I2C2_M0 configuration" >> "$LOGFILE"
         return 1
     fi
+    apply_safe_speaker_volume
     PYTHONPATH="$APP" PYTHONUNBUFFERED=1 nohup "$PYTHON" -m yuandianome \
         --config "$CONFIG" run >> "$LOGFILE" 2>&1 </dev/null &
     pid=$!
