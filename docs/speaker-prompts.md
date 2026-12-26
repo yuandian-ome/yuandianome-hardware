@@ -40,8 +40,9 @@
 ## 音量保护
 
 - `deploy/S99yuandianome` 的 `apply_safe_speaker_volume()` 在每次服务启动时设置：
-  `DAC LINEOUT Volume=6/30 (20%, -30 dB)`、`DAC HPMIX Volume=1 (0 dB)`。
-- 重启整板后已复核这两个值；`amixer sget` 显示 `[20%] [-30.00dB]`。
+`DAC LINEOUT Volume=12/30 (40%, -21 dB)`、`DAC HPMIX Volume=1 (0 dB)`。
+（最初为 20%，用户试听后要求调到 40%；`DAC HPMIX` 不升到 +6 dB 的档。）
+- 重启整板后已复核这两个值；`amixer sget` 显示 `[40%] [-21.00dB]`。
 - 原厂开机试音 WAV 已改名禁用并备份；不会以原 volume 50 自动响。
 - 已用该配置实际调用插件：`door.opened` → `door_open.wav` 返回 0；
   `door.closed reason=max_record_s` 不启动新 aplay；`door.closed reason=distance_returned`
@@ -51,4 +52,16 @@
 
 直接替换 `/yuandianome/sounds/` 下两个同名 WAV 并保持文件可读即可；不需要改代码或重启服务
 （插件每次事件会重新检查文件）。如果希望改事件映射/过滤，修改 `config.json` 后重启
-`S99yuandianome`。不要把 `DAC LINEOUT`/`DAC HPMIX` 调高，否则会越过 1/5 音量上限。
+`S99yuandianome`。不要把 `DAC LINEOUT`/`DAC HPMIX` 调高，否则会越过当前 40% 音量上限。
+
+## 2026-12-26 用户试听反馈与 40% 复核
+
+- 用户反馈在 20% 时听到像一声“嘟”，要听清开门声，要求调到 40% 再试。
+- 已把 `apply_safe_speaker_volume()` 的 `DAC LINEOUT Volume` 从 6 改为 **12/30**
+  （40%，-21 dB），`DAC HPMIX` 保持 1（0 dB）。重启服务后 `amixer sget` 已确认
+  `Mono: 12 [40%] [-21.00dB]`。
+- 已通过实际插件再次分别触发 `door.opened` → `door_open.wav`、`door.closed
+  reason=distance_returned` → `door_closed.wav`，两次 aplay 退出码均为 0。
+- 提示音仍是两短音设计：开门 523.25 Hz→783.99 Hz，关门 783.99 Hz→523.25 Hz，
+  各两个音之间隔 60 ms。若 40% 仍听成单声，需先排查是否有别的单频提示源，或把音色
+  改成更容易分辨的长音/语音包。
