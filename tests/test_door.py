@@ -115,6 +115,17 @@ class DoorStateMachineTests(unittest.TestCase):
         self.assertFalse(any(events))
         self.assertEqual(self.sm.state, DoorState.CLOSED)
 
+        # Re-armed by the closed-door reading: a subsequent opening works normally.
+        reopened = None
+        for _ in range(20):
+            reopened = self.sm.update(reading(100, t), t)
+            t += 0.1
+            if reopened is not None:
+                break
+        self.assertIsNotNone(reopened)
+        self.assertEqual(reopened.kind, "opened")
+        self.assertEqual(self.sm.state, DoorState.OPEN)
+
 
 if __name__ == "__main__":
     unittest.main()

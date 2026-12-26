@@ -37,7 +37,7 @@ Luckfox Pico Ultra W（RV1106）上的冰箱门事件录制设备端代码：**V
 1. **上电标定**：服务以 10 Hz 采 20 个有效距离样本，取中位数作为关门基准 `baseline_mm`（上电时需关门）。
 2. **门状态机**：当前 5 个有效样本中位数 > `baseline + 60 mm` 持续 0.6 s → 开门；回升到 `baseline + 30 mm` 以内持续 1.2 s → 关门。
 3. **滚动预录**：服务运行时摄像头通过 FFmpeg 将最近约 4 秒视频写入 `/dev/shm/yuandianome-video-ring`，麦克风同步保留最近约 4 秒 PCM。
-4. **录制与保存**：触发开门后继续写 `video.ts` / `audio.pcm`；关门后停止麦克风与摄像头，裁掉音频预热段，转 AAC 并封装 MP4，`ffprobe` 校验后原子保存到 `/yuandianome/records/YYYY-MM-DD/`，同名 JSON 记录会话元数据。超过 `max_record_s`（默认 180 秒）的异常长开门会自动收尾。
+4. **录制与保存**：触发开门后继续写 `video.ts` / `audio.pcm`；关门后停止麦克风与摄像头，裁掉音频预热段，转 AAC 并封装 MP4，`ffprobe` 校验后原子保存到 `/yuandianome/records/YYYY-MM-DD/`，同名 JSON 记录会话元数据。超过 `max_record_s`（默认 1800 秒 = 30 分钟）的异常长开门会自动收尾。
 5. **事件插件**：会话保存后发出 `session.saved`；启用的 `upload_http` 把 MP4 放入持久化队列并后台上传。启用的 `live_push_http` 则在 `door.opened` 到 `door.closed` 之间另起一条 FFmpeg（stream copy）把 MPEG-TS 实时传到云端。`heartbeat_http` 独立每 30 秒上报设备心跳与 WiFi 信号。
 6. **存储配额**：默认 4 GiB，超限删除最旧录像。
 
@@ -201,7 +201,7 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 
 - 仅在 `door.opened → door.closed` 的开门会话中由 `live_push_http` 推流；`session.failed` 也收尾。开门时启动第二条 FFmpeg 读取 `rtsp://127.0.0.1/live/0`，`-c:v copy` 输出 MPEG-TS（H.265、仅视频）走 HTTPS chunked PUT；不阻塞距离采样，也不影响原 MP4 与预录。
 - **先启动 FFmpeg，再建立 TLS 连接**：连接期间的早期 MPEG-TS 放在默认 8 MiB 的有界内存队列里，连接好后补发（即使门已经关），避免 1–2 秒短开门因握手慢而丢流；`max_buffered_bytes` 可调。超过队列或握手失败时按失败记录，原 MP4 上传不受影响。
-- 一次开门会话对应一个云端 `.ts` 切片（默认最长 180 秒），云端目录 `/opt/yuandianome/live/<SN>/<YYYY-MM-DD>/<sessionId>.ts`，保留 30 天；不做小程序实时播放。
+- 一次开门会话对应一个云端 `.ts` 切片（默认最长 1800 秒 = 30 分钟），云端目录 `/opt/yuandianome/live/<SN>/<YYYY-MM-DD>/<sessionId>.ts`，保留 30 天；不做小程序实时播放。
 - 板端状态 `/yuandianome/state/live-push-status.json`（`idle/streaming/ok/failed/cancelled`）；日志搜索 `live_push_http`。实时流失败不回放，原有 `upload_http` 最终 MP4 上传独立保留。完整接口/验证见 [实时流文档](docs/live-streaming.md)。
 
 ## 状态与日志

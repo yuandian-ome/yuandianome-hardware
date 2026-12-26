@@ -138,7 +138,7 @@ class StorageSettings:
 @dataclass
 class RuntimeSettings:
     sample_period_s: float = 0.1
-    max_record_s: float = 180.0
+    max_record_s: float = 1800.0
     status_path: str = "/yuandianome/state/status.json"
     log_level: str = "INFO"
 
