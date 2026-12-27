@@ -148,7 +148,7 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 - `upload_http.settings.url` 填视频服务上传地址（示例：`http://<video-host>:3000/api/videos/stream`，`method: "PUT"`，`Content-Type: video/mp4`）。config 示例按该流式接口填 `PUT`；插件代码默认 `POST`。
 - `heartbeat_http.settings.url` 填后端设备事件接口（示例：`http://<backend-host>:48080/app-api/ome/device/events`），`secret` 为部署注入的 `X-Ome-Device-Secret`，`tenant_id` 按后端配置。`device_sn` **留空**即可，插件自动读取硬件序列号；如需临时覆盖可填，但不要写 device ID。`firmware` 留空时自动用 `yuandianome.__version__`。
 - `live_push_http.settings.url` 填云端实时流入口（生产为 `https://yuandianome.top/video/api/live/stream`），`secret` 与 `heartbeat_http` 的设备 ingest secret 相同；`device_sn` 留空自动读 SN。`timeout_s`、`stop_grace_s`、`verify_tls`、`max_buffered_bytes`、`status_path` 可选，默认值见 `config.example.json`。
-- `cloud_vision` 在 `session.started` 时连云端视觉会话：抓 5 帧 → 主动提问 → 播报/录音回答 → `door.closed` 后 end 结算。配置与依赖见 [cloud-vision.md](docs/cloud-vision.md)。
+- `cloud_vision` 在 `session.started` 时连云端视觉会话：板端用 `-c:v copy` 截 2 秒 H.265 短视频 → 服务端 FFmpeg 抽 5 帧 → 主动提问 → 播报/录音回答 → `door.closed` 后 end 结算。配置与依赖见 [cloud-vision.md](docs/cloud-vision.md)。
 - 真实配置请只在板端 `/yuandianome/config.json` 保存；不要提交到本仓库。
 
 ## WiFi 配网

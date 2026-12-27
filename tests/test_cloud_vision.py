@@ -85,6 +85,7 @@ class CloudVisionPluginTests(unittest.TestCase):
             "device_sn": "SN1",
             "secret": "s",
             "rtsp_url": "rtsp://127.0.0.1/live/0",
+            "observe_mode": "frames",
             "answer_record_s": 0.5,
             "status_path": str(self.tmp / "status.json"),
         }, ws_factory=lambda url, headers: self.ws, http_post=self.http)
@@ -151,6 +152,25 @@ class CloudVisionPluginTests(unittest.TestCase):
     def test_stereo_left_channel_is_sent(self):
         self.assertEqual(self.plugin._stereo_to_mono(b"\x01\x00\x02\x00\x03\x00\x04\x00"),
                          b"\x01\x00\x03\x00")
+
+    def test_video_mode_sends_observe_video(self):
+        self.plugin.observe_mode = "video"
+        self.plugin.startup()
+        captured = []
+        self.plugin._capture_video = lambda work_dir: captured.append(work_dir) or "VklERU8="
+        self.plugin._play_pcm = lambda pcm, rate: None  # no speaker on the test host
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-video", "work_dir": str(self.work)}))
+        self.wait_phase("outcome_done")
+        obs = next(op[1] for op in self.ws.sent
+                   if op[0] == "json" and op[1].get("type") == "observe")
+        self.assertEqual(obs.get("video"), "VklERU8=")
+        self.assertNotIn("frames", obs)
+        self.assertEqual(captured, [self.work])
+        self.plugin.on_event(Event(DOOR_CLOSED, 2.0,
+                                   {"session_id": "s-video", "reason": "distance_returned"}))
+        self.wait_phase("ended")
+        self.assertEqual(self.plugin._last_ended["status"], "DONE")
 
 
 if __name__ == "__main__":

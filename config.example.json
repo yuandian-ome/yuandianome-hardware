@@ -119,7 +119,10 @@
         "turn_timeout_s": 150.0,
         "request_timeout_s": 10.0,
         "verify_tls": true,
-        "status_path": "/yuandianome/state/cloud-vision-status.json"
+        "status_path": "/yuandianome/state/cloud-vision-status.json",
+        "observe_mode": "video",
+        "video_clip_s": 2.0,
+        "video_timeout_s": 25.0
       }
     },
     {

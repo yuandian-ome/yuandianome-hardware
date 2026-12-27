@@ -7,7 +7,8 @@ session.started
   → POST /app-api/ome/vision/start (deviceSn + requestId，服务端返回 sessionNo)
   → WSS /app-api/ome/vision/voice?sessionNo=...
   → hello / ready
-  → ffmpeg 从 RTSP 抓 5 帧 → observe
+  → ffmpeg -c:v copy -t 2 从 RTSP 截 2 秒 H.265 MPEG-TS → observe {video: base64}
+  → 服务器 FFmpeg 抽 5 帧（板端不解码）
   → question + speak_start + 二进制 PCM（24000Hz） + speak_done
   → aplay 播放问题
   → 从 audio.pcm 的当前位置录 5 秒 → 左声道 16k PCM → 二进制帧 → audio_end
@@ -36,6 +37,8 @@ door.closed
     "rtsp_url": "rtsp://127.0.0.1/live/0",
     "aplay": "aplay",
     "speaker_device": "hw:0,0",
+    "observe_mode": "video",
+    "video_clip_s": 2.0,
     "answer_record_s": 5.0
   }
 }
@@ -50,10 +53,13 @@ door.closed
 
 | 参数 | 默认 | 说明 |
 |---|---:|---|
-| `observe_delay_s` | `0.0` | 门开事件后延迟多久开始抓 5 帧 |
-| `frame_fps` | `4` | 抓帧帧率（约 1.2 秒拿到 5 帧） |
-| `frame_width` | `640` | 帧宽度；高度按原比例 |
-| `frame_timeout_s` | `25` | ffmpeg 抓 5 帧超时 |
+| `observe_mode` | `video` | `video`：传短 clip；`frames`：兼容旧板端 5 帧上传 |
+| `video_clip_s` | `2.0` | 板端 stream-copy 多长的 H.265 视频（不重编码） |
+| `video_timeout_s` | `25` | 截短 clip 的超时 |
+| `observe_delay_s` | `0.0` | 门开事件后延迟多久开始截视频 |
+| `frame_fps` | `4` | 仅 `observe_mode=frames` 时使用 |
+| `frame_width` | `640` | 仅 `frames` 模式帧宽度 |
+| `frame_timeout_s` | `25` | 仅 `frames` 模式抽帧超时 |
 | `answer_record_s` | `5.0` | 播完问题后录多少秒回答 |
 | `turn_timeout_s` | `150` | 等待服务端一轮消息的超时 |
 | `verify_tls` | `true` | WSS 是否校验 HTTPS 证书 |
@@ -62,10 +68,10 @@ door.closed
 ## 板端依赖
 
 - 现有 `camera_rtsp` 与 RTSP 流（`rtsp_url`）
-- `ffmpeg`（RTSP → 5 张 JPEG，只用命令行，不装 OpenCV）
+- `ffmpeg`（只做 RTSP H.265 stream-copy → 短 MPEG-TS，不在板端解码/转码）
 - `aplay` 和已接好的扬声器（`speaker_device`）
 - 现有 `microphone_alsa` 正在写的 `work_dir/audio.pcm`（16k 双声道，取左声道）
-- 服务端已有 `/app-api/ome/vision/voice` 与 `/ome/vision/end`
+- 服务端已有 `/app-api/ome/vision/voice`（`observe.video`）与 `/ome/vision/end`；服务端 FFmpeg 抽 5 帧
 
 ## 测试
 
@@ -74,4 +80,4 @@ python3 -m unittest tests.test_cloud_vision tests.test_ws_client -v
 python3 -m unittest discover -s tests
 ```
 
-真机还需要验证：RTSP 二次连接能不能抓到 5 帧、aplay 是否出声、`audio.pcm` 的实时读取时序、板端 TLS 证书库。
+真机还需要验证：RTSP 第三路连接能否稳定 stream-copy 2 秒、aplay 是否出声、`audio.pcm` 的实时读取时序、板端 TLS 证书库。

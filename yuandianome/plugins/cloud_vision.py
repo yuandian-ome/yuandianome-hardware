@@ -2,7 +2,8 @@
 
 Listens to the normal ``session.started`` / ``door.closed`` events.  On a
 session it opens the Ome cloud vision session (server-issued sessionNo),
-connects one WebSocket for the whole door-open period, sends five frames,
+connects one WebSocket for the whole door-open period, sends a short H.265
+clip (server-side frame sampling; frame upload remains as a fallback),
 plays Qwen's proactively-asked question on the speaker, records the answer
 from the already-running microphone file, and only sends ``end`` when the
 door is closed (or the main loop force-ends on timeout).
@@ -57,6 +58,11 @@ class CloudVisionPlugin(Plugin):
         self.aplay = str(s.get("aplay", "aplay") or "aplay")
         self.speaker_device = str(s.get("speaker_device", "hw:0,0") or "hw:0,0")
         self.observe_delay_s = max(0.0, float(s.get("observe_delay_s", 0.0)))
+        self.observe_mode = str(s.get("observe_mode", "video") or "video").strip().lower()
+        if self.observe_mode not in ("video", "frames"):
+            raise ValueError("cloud_vision observe_mode must be 'video' or 'frames'")
+        self.video_clip_s = max(0.5, float(s.get("video_clip_s", 2.0)))
+        self.video_timeout_s = max(1.0, float(s.get("video_timeout_s", 25.0)))
         self.frame_fps = max(1, int(s.get("frame_fps", 4)))
         self.frame_width = max(160, int(s.get("frame_width", 640)))
         self.frame_timeout_s = max(1.0, float(s.get("frame_timeout_s", 25.0)))
@@ -206,9 +212,15 @@ class CloudVisionPlugin(Plugin):
 
             if self.observe_delay_s:
                 time.sleep(self.observe_delay_s)
-            frames = self._capture_frames(work_dir)
-            self._set_phase("observing")
-            ws.send_json({"type": "observe", "frames": frames})
+            self._set_phase("capturing")
+            if self.observe_mode == "video":
+                video_b64 = self._capture_video(work_dir)
+                self._set_phase("observing")
+                ws.send_json({"type": "observe", "video": video_b64})
+            else:
+                frames = self._capture_frames(work_dir)
+                self._set_phase("observing")
+                ws.send_json({"type": "observe", "frames": frames})
             self._converse(ws, work_dir)
             self._set_phase("outcome_done")
 
@@ -478,8 +490,36 @@ class CloudVisionPlugin(Plugin):
         log.info("cloud_vision: sent answer PCM %.2fs", len(mono) / (self._mic_rate * 2.0))
 
     # ------------------------------------------------------------------
-    # Five-frame capture
+    # Video clip / five-frame capture
     # ------------------------------------------------------------------
+    def _capture_video(self, work_dir: Path) -> str:
+        """Stream-copy a short H.265 MPEG-TS clip; no decode/encode on the board."""
+        if not self.rtsp_url:
+            raise CloudVisionError("rtsp_url is not configured")
+        out = Path(work_dir) / "vision_video"
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / "observe.ts"
+        if path.exists():
+            path.unlink()
+        cmd = [self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
+               "-analyzeduration", "0", "-probesize", "4096",
+               "-rtsp_transport", self.transport, "-i", self.rtsp_url,
+               "-map", "0:v:0", "-an", "-c:v", "copy", "-t", str(self.video_clip_s),
+               "-f", "mpegts", "-y", str(path)]
+        log.info("cloud_vision: capturing %.1fs video clip (stream copy): %s",
+                 self.video_clip_s, " ".join(cmd))
+        try:
+            cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=self.video_timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            raise CloudVisionError("video clip capture timed out") from exc
+        if cp.returncode != 0 or not path.exists() or path.stat().st_size == 0:
+            tail = (cp.stderr or b"").decode("utf-8", "replace")[-500:]
+            raise CloudVisionError("video clip capture failed rc=%s: %s" % (cp.returncode, tail))
+        raw = path.read_bytes()
+        log.info("cloud_vision: video clip ready %d bytes", len(raw))
+        return base64.b64encode(raw).decode()
+
     def _capture_frames(self, work_dir: Path) -> list[str]:
         if not self.rtsp_url:
             raise CloudVisionError("rtsp_url is not configured")
