@@ -98,6 +98,31 @@
       }
     },
     {
+      "id": "cloud_vision",
+      "enabled": false,
+      "settings": {
+        "base_url": "",
+        "device_sn": "",
+        "secret": "",
+        "tenant_id": "1",
+        "zone": "cold_front",
+        "rtsp_url": "rtsp://127.0.0.1/live/0",
+        "ffmpeg": "ffmpeg",
+        "transport": "tcp",
+        "aplay": "aplay",
+        "speaker_device": "hw:0,0",
+        "observe_delay_s": 0.0,
+        "frame_fps": 4,
+        "frame_width": 640,
+        "frame_timeout_s": 25.0,
+        "answer_record_s": 5.0,
+        "turn_timeout_s": 150.0,
+        "request_timeout_s": 10.0,
+        "verify_tls": true,
+        "status_path": "/yuandianome/state/cloud-vision-status.json"
+      }
+    },
+    {
       "id": "speaker_alsa",
       "enabled": false,
       "settings": {
@@ -107,7 +132,11 @@
           "door.opened": "/yuandianome/sounds/door_open.wav",
           "door.closed": "/yuandianome/sounds/door_closed.wav"
         },
-        "when": {"door.closed": {"reason": "distance_returned"}}
+        "when": {
+          "door.closed": {
+            "reason": "distance_returned"
+          }
+        }
       }
     }
   ],
