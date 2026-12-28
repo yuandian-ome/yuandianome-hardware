@@ -64,6 +64,18 @@ DEFAULT_LIVE_PUSH_SETTINGS = {
     "verify_tls": True, "chunk_bytes": 16384, "max_buffered_bytes": 8388608,
     "status_path": "/yuandianome/state/live-push-status.json",
 }
+DEFAULT_CLOUD_VISION_SETTINGS = {
+    "base_url": "", "device_sn": "", "secret": "", "tenant_id": "1",
+    "zone": "cold_front",
+    "rtsp_url": "rtsp://127.0.0.1/live/0", "ffmpeg": "ffmpeg",
+    "transport": "tcp", "aplay": "aplay", "speaker_device": "hw:0,0",
+    "observe_mode": "video", "video_clip_s": 2.0, "video_timeout_s": 25.0,
+    "observe_delay_s": 0.0, "frame_fps": 4, "frame_width": 640,
+    "frame_timeout_s": 25.0, "answer_record_s": 5.0,
+    "turn_timeout_s": 150.0, "request_timeout_s": 10.0,
+    "verify_tls": True,
+    "status_path": "/yuandianome/state/cloud-vision-status.json",
+}
 
 
 @dataclass
@@ -95,6 +107,7 @@ def default_plugin_entries() -> list[PluginEntry]:
         PluginEntry("upload_http", False, dict(DEFAULT_UPLOAD_SETTINGS)),
         PluginEntry("heartbeat_http", False, dict(DEFAULT_HEARTBEAT_SETTINGS)),
         PluginEntry("live_push_http", False, dict(DEFAULT_LIVE_PUSH_SETTINGS)),
+        PluginEntry("cloud_vision", False, dict(DEFAULT_CLOUD_VISION_SETTINGS)),
         PluginEntry("speaker_alsa", False, dict(DEFAULT_SPEAKER_SETTINGS)),
     ]
 
