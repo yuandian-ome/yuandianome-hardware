@@ -129,6 +129,34 @@
       }
     },
     {
+      "id": "call_http",
+      "enabled": false,
+      "settings": {
+        "base_url": "",
+        "secret": "",
+        "device_sn": "",
+        "tenant_id": "1",
+        "rtsp_url": "rtsp://127.0.0.1/live/0",
+        "ffmpeg": "ffmpeg",
+        "transport": "tcp",
+        "fps": 4,
+        "frame_width": 640,
+        "jpeg_quality": 7,
+        "aplay": "aplay",
+        "speaker_device": "hw:0,0",
+        "sample_rate": 16000,
+        "aplay_buffer_ms": 240,
+        "aplay_period_ms": 20,
+        "poll_timeout_s": 20.0,
+        "audio_poll_timeout_s": 2.0,
+        "max_call_s": 600.0,
+        "request_timeout_s": 10.0,
+        "stop_grace_s": 2.0,
+        "verify_tls": true,
+        "status_path": "/yuandianome/state/call-status.json"
+      }
+    },
+    {
       "id": "speaker_alsa",
       "enabled": false,
       "settings": {

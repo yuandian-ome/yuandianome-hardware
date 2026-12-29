@@ -85,8 +85,11 @@ Cloud Nginx 将该路径反代到云上回看服务 `127.0.0.1:3000` 的 `PUT /a
 ## 尚未完成 / 待验证
 
 - 云端独立回看列表已出现真实门事件 MP4，但后端 `ome_fridge_session` / `ome_media_asset`
-  仍为 0；小程序回看页调用的 `/app-api/ome/media/list` 还没有自动关联，需要后续接通
-  上传回调/媒体元数据。
+  仍为 0；该次真实门事件发生时设备尚未在后端绑定，未生成开门会话。
+- 2026-12-29 已接通：回看服务 `PUT /api/videos/stream` 会保存 `X-Session-Id`（并从
+  `yuandianome_<sessionId>.mp4` 解析会话号），同一会话重复上传幂等；后端
+  `/app-api/ome/media/list` 读取回看服务列表，按 `sessionId` 匹配 `ome_fridge_session`
+  过滤到当前用户家庭/设备，并新增 `/app-api/ome/media/replay/{videoId}/stream` 播放代理。
 - 触发仍是**门开会话成片**，不是“第一件到最后一件物品”视觉事件；视觉门控只做了离线原型。
 - 长时间离线恢复、配额清理与待传任务冲突、云端对重复 `Idempotency-Key` 的处理未验证。
 - 上传文件命名没有设备/家庭元数据，多设备回看归属可能需后续补字段。

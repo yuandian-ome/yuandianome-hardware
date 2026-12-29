@@ -74,6 +74,7 @@ yuandianome-hardware/
 │     ├─ speaker_alsa.py     可选喇叭事件插件（默认关闭）
 │     ├─ upload_http.py      会话保存后的 MP4 上传
 │     ├─ heartbeat_http.py   在线心跳 + RSSI + 在线状态/解绑联动
+│     ├─ call_http.py        畅连通话：实时 JPEG 画面上传 + 手机语音喇叭播放
 │     └─ live_push_http.py   开门期间实时 MPEG-TS 推流（每条开门会话一个切片）
 ├─ deploy/
 │  ├─ S99yuandianome        录像服务 init 脚本
@@ -143,12 +144,13 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 ## 配置
 
 - 完整字段见 [config.example.json](config.example.json)：`plugins`、`door`、`finalize`、`storage`、`runtime`。
-- 默认 `distance_vl53l1x` / `camera_rtsp` / `microphone_alsa` 启用；`upload_http` / `heartbeat_http` / `live_push_http` / `cloud_vision` / `speaker_alsa` 默认关闭，需要填写部署地址/密钥后启用。
+- 默认 `distance_vl53l1x` / `camera_rtsp` / `microphone_alsa` 启用；`upload_http` / `heartbeat_http` / `live_push_http` / `cloud_vision` / `call_http` / `speaker_alsa` 默认关闭，需要填写部署地址/密钥后启用。
 - 所有 `/yuandianome/...` 默认路径、I²C 地址、音视频参数、阈值都有默认并可在 `config.json` 覆盖；没有把设备 ID、服务器 IP、secret 写死在代码里。
 - `upload_http.settings.url` 填视频服务上传地址（示例：`http://<video-host>:3000/api/videos/stream`，`method: "PUT"`，`Content-Type: video/mp4`）。config 示例按该流式接口填 `PUT`；插件代码默认 `POST`。
 - `heartbeat_http.settings.url` 填后端设备事件接口（示例：`http://<backend-host>:48080/app-api/ome/device/events`），`secret` 为部署注入的 `X-Ome-Device-Secret`，`tenant_id` 按后端配置。`device_sn` **留空**即可，插件自动读取硬件序列号；如需临时覆盖可填，但不要写 device ID。`firmware` 留空时自动用 `yuandianome.__version__`。
 - `live_push_http.settings.url` 填云端实时流入口（生产为 `https://yuandianome.top/video/api/live/stream`），`secret` 与 `heartbeat_http` 的设备 ingest secret 相同；`device_sn` 留空自动读 SN。`timeout_s`、`stop_grace_s`、`verify_tls`、`max_buffered_bytes`、`status_path` 可选，默认值见 `config.example.json`。
 - `cloud_vision` 在 `session.started` 时连云端视觉会话：板端用 `-c:v copy` 截 2 秒 H.265 短视频 → 服务端 FFmpeg 抽 5 帧 → 主动提问 → 播报/录音回答 → `door.closed` 后 end 结算。配置与依赖见 [cloud-vision.md](docs/cloud-vision.md)。
+- `call_http` 是畅连通话设备端插件：长轮询 `/app-api/ome/call/device/incoming` 接听小程序来电；通话期间从 `rtsp://127.0.0.1/live/0` 持续抽 JPEG（默认 4fps、640 宽，FFmpeg 带 `-fflags nobuffer -flags low_delay`）上传 `/app-api/ome/call/device/frame`，同时长轮询 `/app-api/ome/call/device/audio/next` 把手机 16 kHz 单声道 PCM 直接写入 `aplay -D hw:0,0`。画面上传与读取解耦，只保留最新一帧，网络慢时自动丢弃旧帧避免延迟堆积；`aplay` 默认带 `--buffer-time=240000 --period-time=20000` 低延迟参数（板端不支持时自动回退默认参数）。`base_url` / `secret` 留空时自动复用已启用 `heartbeat_http` 的配置，`device_sn` 留空自动读板载 SN；板端把 `plugins` 中 `call_http.enabled` 改为 `true` 并重启服务即可生效。状态文件 `/yuandianome/state/call-status.json`，日志搜索 `call_http`。
 - 真实配置请只在板端 `/yuandianome/config.json` 保存；不要提交到本仓库。
 
 ## WiFi 配网
