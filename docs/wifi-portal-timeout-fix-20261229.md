@@ -57,3 +57,7 @@ SoftAP 模式没有可给本机分配地址的上游 DHCP，于是网关地址�
 
 注意：**重烧录会恢复厂商 RkLunch/S99hciinit 并通过相机服务恢复 rkipc 的 WiFi
 副作用**；以后重烧后需要重新应用这两个修复，否则配网页会再次超时。
+
+仓库现已包含可重复执行的修复脚本：
+[deploy/fix-rkipc-wifi-conflict.sh](../deploy/fix-rkipc-wifi-conflict.sh)。
+在板端以 root 执行后重启即可；脚本可重复运行。
