@@ -54,8 +54,10 @@ DEFAULT_HEARTBEAT_SETTINGS = {
     "interval_s": 30.0, "timeout_s": 5.0,
     "retry_base_s": 2.0, "retry_max_s": 60.0,
     "power": "wall_usb", "zone": "cold_front", "interface": "wlan0",
-    "firmware": "",
+    "firmware": "", "report_events": True,
+    "event_max_attempts": 3,
     "status_path": "/yuandianome/state/heartbeat-status.json",
+    "storage_path": "/yuandianome/records",
 }
 DEFAULT_LIVE_PUSH_SETTINGS = {
     "url": "", "secret": "", "device_sn": "",

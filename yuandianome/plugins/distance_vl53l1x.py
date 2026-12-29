@@ -72,6 +72,8 @@ class VL53L1XPlugin(Plugin):
         self._calibration_samples: list[list[float]] = [[] for _ in specs]
         self._baselines: tuple[float | None, ...] | None = None
         self.baseline_mm: float | None = None
+        self._last_valid_mm: float | None = None
+        self._last_valid_at: float | None = None
 
         # Open sensors independently: one absent/unplugged sensor must not stop
         # the remaining sensor from keeping the door recorder alive.
@@ -201,11 +203,24 @@ class VL53L1XPlugin(Plugin):
             )
             fused = float(self.baseline_mm) + (
                 float(chosen.distance_mm) - self._baselines[index])
+        self._last_valid_mm = float(fused)
+        self._last_valid_at = time.monotonic()
         return DistanceReading(
             True, fused, chosen.raw_status,
             max(reading.timestamp for _, reading in usable),
             None, tuple(samples),
         )
+
+    def latest_distance_cm(self) -> int | None:
+        """Latest valid fused distance in centimetres for heartbeat/self-check.
+
+        Returns None when the sensor has not produced a fresh valid reading
+        within the freshness window, so stale values are never reported.
+        """
+        if (self._last_valid_mm is None or self._last_valid_at is None
+                or time.monotonic() - self._last_valid_at > 5.0):
+            return None
+        return int(round(self._last_valid_mm / 10.0))
 
     def close(self) -> None:
         for source in self.sources:

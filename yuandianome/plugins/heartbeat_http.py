@@ -9,12 +9,15 @@ make the mini-program show the fridge as online.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import logging
 import os
 from pathlib import Path
+import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -23,6 +26,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .. import __version__
+from ..device_settings import (
+    alert_enabled, door_events_enabled, load_device_settings,
+    normalize_device_settings, save_device_settings,
+)
+from ..events import DOOR_CLOSED, DOOR_OPENED, Event
 from ..identity import read_board_serial
 from .base import Plugin
 
@@ -65,10 +73,17 @@ class HeartbeatHttpPlugin(Plugin):
         self.zone = str(s.get("zone", "cold_front") or "cold_front")
         self.firmware = str(s.get("firmware", "") or ("yuandianome %s" % __version__))
         self.interface = str(s.get("interface", "wlan0") or "").strip()
+        self.report_events = bool(s.get("report_events", True))
+        self.event_max_attempts = max(1, int(s.get("event_max_attempts", 3)))
         battery = s.get("battery")
         self.battery = int(battery) if battery is not None else None
         self.status_path = Path(s.get("status_path", "/yuandianome/state/heartbeat-status.json"))
         self.bound_state_path = Path(s.get("bound_state_path", "/yuandianome/state/heartbeat-bound.json"))
+        self.storage_path = Path(s.get("storage_path", "/yuandianome/records"))
+        settings_path = str(s.get("settings_path", "") or "").strip()
+        self.settings_path = Path(settings_path) if settings_path else self.status_path.with_name("device-settings.json")
+        self._settings_lock = threading.Lock()
+        self._device_settings = load_device_settings(self.settings_path)
         self._handled_release_id: str | None = None
         self._was_bound = self._load_bound_state()
         self.headers = {
@@ -91,6 +106,14 @@ class HeartbeatHttpPlugin(Plugin):
         self._last_attempt_epoch: float | None = None
         self._unbind_reset_done = False
 
+        self._event_queue: queue.Queue = queue.Queue()
+        self._event_stop = threading.Event()
+        self._event_thread: threading.Thread | None = None
+        self._reporting_active = False
+        self._event_lock = threading.Lock()
+        self._event_sequence = 0
+        self._power_reported = False
+
     # ---------- lifecycle ----------
     def startup(self) -> None:
         if not self.url or not self.device_sn:
@@ -99,9 +122,15 @@ class HeartbeatHttpPlugin(Plugin):
         if not self.secret:
             log.warning("heartbeat_http: device secret is empty; backend will reject heartbeats")
         self._stop_event.clear()
+        self._event_stop.clear()
+        self._reporting_active = True
         self._write_status()
         self._thread = threading.Thread(target=self._worker, name="heartbeat-http", daemon=True)
         self._thread.start()
+        if self.report_events:
+            self._event_thread = threading.Thread(
+                target=self._event_worker, name="heartbeat-events", daemon=True)
+            self._event_thread.start()
         log.info("heartbeat_http: worker started device_sn=%s interval=%.1fs url=%s",
                  self.device_sn, self.interval_s, self.url)
 
@@ -109,6 +138,13 @@ class HeartbeatHttpPlugin(Plugin):
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=self.timeout_s + 1.0)
+        self._reporting_active = False
+        self._event_stop.set()
+        if self._event_thread is not None:
+            # Wake the event thread immediately, then let it drain queued
+            # door/power events (e.g. door_closed emitted during shutdown).
+            self._event_queue.put(None)
+            self._event_thread.join(timeout=self.timeout_s * 2 + 2.0)
 
     def wait_for_first_heartbeat(self, timeout_s: float = 5.0) -> bool:
         """Testing/diagnostic helper: wait until the first POST was accepted."""
@@ -152,6 +188,184 @@ class HeartbeatHttpPlugin(Plugin):
             return None
         return parse_iw_signal(result.stdout)
 
+    def _read_storage_pct(self):
+        """Free-space percentage of the recording partition, clamped to 0-100."""
+        statvfs = getattr(os, "statvfs", None)
+        if statvfs is None:
+            return None
+        candidates = [self.storage_path, self.status_path.parent]
+        for path in candidates:
+            try:
+                stats = statvfs(str(path))
+                total = int(stats.f_frsize) * int(stats.f_blocks)
+                if total <= 0:
+                    continue
+                free = int(stats.f_frsize) * int(stats.f_bavail)
+                return max(0, min(100, int(round(free * 100.0 / total))))
+            except (OSError, ValueError, AttributeError):
+                continue
+        return None
+
+    def _read_tof_cm(self):
+        """Latest valid distance reading cached by the distance plugin (cm)."""
+        distance = self.manager.get("distance") if self.manager is not None else None
+        getter = getattr(distance, "latest_distance_cm", None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter()
+        except Exception as exc:
+            log.debug("heartbeat_http: could not read distance: %s", exc)
+            return None
+        return int(value) if value is not None else None
+
+    def _running_status(self, capability: str):
+        """Derive normal/abnormal from a capability plugin's cached process state."""
+        if self.manager is None:
+            return None
+        plugin = self.manager.get(capability)
+        if plugin is None:
+            return "abnormal"
+        running = getattr(plugin, "running", None)
+        if running is True:
+            return "normal"
+        if running is False:
+            recorder = getattr(plugin, "recorder", None)
+            # Continuous pre-roll / ring recorders must be running at all times.
+            if recorder is not None and hasattr(recorder, "pre_roll_s"):
+                return "abnormal"
+            return "normal"
+        return "unknown"
+
+    def _speaker_status(self):
+        """Speaker health from the optional speaker_alsa plugin; unknown if not configured."""
+        if self.manager is None:
+            return None
+        by_id = getattr(self.manager, "by_id", None) or {}
+        plugin = by_id.get("speaker_alsa")
+        if plugin is None:
+            return "unknown"
+        aplay = str(getattr(plugin, "aplay", "aplay") or "aplay")
+        if shutil.which(aplay) is None and not Path(aplay).is_file():
+            return "abnormal"
+        return "normal"
+
+    # ---------- device events (alert switches) ----------
+    def _iso_device_time(self, now: float) -> str:
+        return (datetime.fromtimestamp(now, timezone.utc)
+                .isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+
+    def report_event(self, event_type: str, *, session_no: str | None = None,
+                     alert_type: str | None = None,
+                     extra: Mapping | None = None) -> bool:
+        """Queue one non-heartbeat device event for background delivery.
+
+        ``alert_type`` gates reporting by the cached device switches:
+        ``door`` requires alertDoor, ``offline`` requires alertPower.  The
+        backend keeps the same validation as a second line of defense.
+        """
+        if not self._reporting_active:
+            return False
+        if alert_type == "door":
+            if not door_events_enabled(self.get_device_settings()):
+                return False
+        elif alert_type:
+            if not alert_enabled(self.get_device_settings(), alert_type):
+                return False
+        now = time.time()
+        with self._event_lock:
+            self._event_sequence += 1
+            sequence = self._event_sequence
+        payload = {
+            "eventId": "%s-%s-%d-%d" % (
+                event_type.replace("_", "-"), self.device_sn, int(now * 1000), sequence),
+            "deviceSn": self.device_sn,
+            "type": event_type,
+            "zone": self.zone,
+            "deviceTime": self._iso_device_time(now),
+            "power": self.power,
+            "firmware": self.firmware,
+        }
+        if session_no:
+            payload["sessionNo"] = session_no
+        if self.battery is not None:
+            payload["battery"] = self.battery
+        if isinstance(extra, Mapping):
+            for key, value in extra.items():
+                if value is not None:
+                    payload[str(key)] = value
+        self._event_queue.put(payload)
+        return True
+
+    def report_last_gasp(self) -> bool:
+        """Best-effort offline event for boards with imminent power-loss detection."""
+        return self.report_event("last_gasp", alert_type="offline")
+
+    def _maybe_report_power(self) -> None:
+        if self._power_reported or not self._reporting_active:
+            return
+        if self.report_event("power", alert_type="offline"):
+            self._power_reported = True
+
+    def _send_event(self, payload: dict) -> bool:
+        attempts = 1 if self._event_stop.is_set() else self.event_max_attempts
+        for attempt in range(1, attempts + 1):
+            try:
+                data = self._post(payload)
+                if isinstance(data, Mapping) and isinstance(data.get("settings"), Mapping):
+                    self.apply_device_settings(data.get("settings"))
+                log.info("heartbeat_http: event reported type=%s", payload.get("type"))
+                return True
+            except BackendApiError as exc:
+                log.warning("heartbeat_http: event %s rejected code=%s msg=%s",
+                            payload.get("type"), exc.code, exc.message)
+                return False
+            except Exception as exc:
+                if attempt >= attempts or self._event_stop.is_set():
+                    log.warning("heartbeat_http: event %s failed: %s",
+                                payload.get("type"), exc)
+                    return False
+                wait_s = min(self.retry_base_s * attempt, 5.0)
+                if self._event_stop.wait(wait_s):
+                    return False
+        return False
+
+    def _event_worker(self) -> None:
+        log.info("heartbeat_http: event reporter started device_sn=%s", self.device_sn)
+        while not self._event_stop.is_set():
+            try:
+                try:
+                    payload = self._event_queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if payload is None:
+                    break
+                self._send_event(payload)
+            except Exception:
+                log.exception("heartbeat_http: event worker error")
+        while True:
+            try:
+                payload = self._event_queue.get_nowait()
+            except queue.Empty:
+                break
+            if payload is not None:
+                self._send_event(payload)
+
+    def on_event(self, event: Event) -> None:
+        if not self._reporting_active:
+            return
+        try:
+            if event.name == DOOR_OPENED:
+                session_no = str(event.data.get("session_id") or "")
+                self.report_event("door_opened", session_no=session_no, alert_type="door")
+            elif event.name == DOOR_CLOSED:
+                session_no = str(event.data.get("session_id") or "")
+                self.report_event("door_closed", session_no=session_no, alert_type="door")
+            elif event.name == "power.last_gasp":
+                self.report_last_gasp()
+        except Exception:
+            log.exception("heartbeat_http: failed to handle event %s", event.name)
+
     def _heartbeat_payload(self) -> dict:
         self._sequence += 1
         now = time.time()
@@ -170,15 +384,30 @@ class HeartbeatHttpPlugin(Plugin):
             payload["signal"] = signal
         if self.battery is not None:
             payload["battery"] = self.battery
+        tof_cm = self._read_tof_cm()
+        if tof_cm is not None:
+            payload["tofCm"] = tof_cm
+        storage_pct = self._read_storage_pct()
+        if storage_pct is not None:
+            payload["storagePct"] = storage_pct
+        camera_status = self._running_status("camera")
+        if camera_status is not None:
+            payload["cameraStatus"] = camera_status
+        mic_status = self._running_status("microphone")
+        if mic_status is not None:
+            payload["micStatus"] = mic_status
+        speaker_status = self._speaker_status()
+        if speaker_status is not None:
+            payload["speakerStatus"] = speaker_status
         return payload
 
-    def _post(self, payload: dict) -> None:
+    def _post(self, payload: dict) -> dict | None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         request = Request(self.url, data=body, headers=self.headers, method="POST")
         try:
             with urlopen(request, timeout=self.timeout_s) as response:
                 status = int(getattr(response, "status", 200) or 200)
-                raw = response.read(4096)
+                raw = response.read(65536)
         except HTTPError as exc:
             detail = ""
             try:
@@ -198,6 +427,25 @@ class HeartbeatHttpPlugin(Plugin):
             raise RuntimeError("backend returned non-JSON response: %s" % exc)
         if isinstance(data, dict) and data.get("code") not in (None, 0):
             raise BackendApiError(data.get("code"), data.get("msg", ""), data.get("data"))
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            return data.get("data")
+        return None
+
+    # ---------- device settings (from heartbeat response / cloud pull) ----------
+    def get_device_settings(self) -> dict:
+        """Return the latest known device feature settings (never None)."""
+        with self._settings_lock:
+            return normalize_device_settings(self._device_settings)
+
+    def apply_device_settings(self, raw) -> dict:
+        """Merge a settings snapshot, update memory and persist to disk."""
+        if isinstance(raw, Mapping) and isinstance(raw.get("settings"), Mapping):
+            raw = raw.get("settings")
+        with self._settings_lock:
+            merged = normalize_device_settings(raw, self._device_settings)
+            self._device_settings = merged
+        save_device_settings(self.settings_path, merged)
+        return merged
 
     def _reset_wifi_for_unbind(self) -> bool:
         """After unbind the board SN no longer maps to a bound device.
@@ -259,7 +507,9 @@ class HeartbeatHttpPlugin(Plugin):
         while not self._stop_event.wait(wait_s):
             self._last_attempt_epoch = time.time()
             try:
-                self._post(self._heartbeat_payload())
+                data = self._post(self._heartbeat_payload())
+                if isinstance(data, Mapping) and isinstance(data.get("settings"), Mapping):
+                    self.apply_device_settings(data.get("settings"))
             except Exception as exc:
                 if isinstance(exc, BackendApiError) and str(exc.code) == str(DEVICE_RELEASED_CODE):
                     release_value = (exc.data or {}).get("releaseId")
@@ -307,6 +557,8 @@ class HeartbeatHttpPlugin(Plugin):
                 self._save_bound_state(True)
             self._write_status()
             self._first_success.set()
+            if self.report_events:
+                self._maybe_report_power()
             log.info("heartbeat_http: heartbeat ok device_sn=%s", self.device_sn)
             wait_s = self.interval_s
 

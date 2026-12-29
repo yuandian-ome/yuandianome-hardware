@@ -7,6 +7,7 @@ import unittest
 from collections import deque
 from pathlib import Path
 
+from yuandianome.device_settings import save_device_settings
 from yuandianome.events import DOOR_CLOSED, SESSION_STARTED, Event
 from yuandianome.plugins.cloud_vision import CloudVisionPlugin
 from yuandianome.ws_client import WebSocketTimeout
@@ -22,6 +23,28 @@ class FakeHttp:
                                                 "status": "CAPTURING", "replayed": False}}
 
 
+class FakeHeartbeat:
+    def __init__(self, settings):
+        self.settings = settings
+        self.apply_calls = []
+
+    def get_device_settings(self):
+        return dict(self.settings)
+
+    def apply_device_settings(self, raw):
+        self.apply_calls.append(raw)
+        self.settings.update(raw)
+        return dict(self.settings)
+
+
+class FakeManager:
+    def __init__(self, heartbeat):
+        self.by_id = {"heartbeat_http": heartbeat}
+
+    def get(self, capability):
+        return None
+
+
 class FakeWs:
     """Small peer that reacts to what the plugin sends."""
 
@@ -31,6 +54,7 @@ class FakeWs:
         self.inbox = deque()
         self.connected = False
         self.closed = False
+        self.auto_answer_done = False
 
     def connect(self):
         self.connected = True
@@ -49,6 +73,9 @@ class FakeWs:
             self.inbox.append({"type": "speak_start", "kind": "question", "candidateId": 1})
             self.inbox.append(b"\x00\x01" * 200)
             self.inbox.append({"type": "speak_done", "kind": "question", "candidateId": 1})
+            if self.auto_answer_done:
+                self.inbox.append({"type": "answer_done", "candidateId": 1,
+                                   "status": "voice_consent_off"})
         elif t == "audio_end":
             self.inbox.append({"type": "answer_ack", "candidateId": 1, "status": "confirmed",
                                "name": "牛奶", "count": 1, "unit": "瓶"})
@@ -80,6 +107,12 @@ class CloudVisionPluginTests(unittest.TestCase):
         (self.work / "audio.pcm").write_bytes(b"")
         self.ws = FakeWs(self.work)
         self.http = FakeHttp()
+        self.settings_file = self.tmp / "device-settings.json"
+        self.remote_settings = {
+            "broadcast": "normal", "nightMute": False,
+            "imageConsent": True, "voiceConsent": True,
+        }
+        save_device_settings(self.settings_file, self.remote_settings)
         self.plugin = CloudVisionPlugin({
             "base_url": "https://example.test/app-api",
             "device_sn": "SN1",
@@ -88,7 +121,10 @@ class CloudVisionPluginTests(unittest.TestCase):
             "observe_mode": "frames",
             "answer_record_s": 0.5,
             "status_path": str(self.tmp / "status.json"),
+            "device_settings_path": str(self.settings_file),
         }, ws_factory=lambda url, headers: self.ws, http_post=self.http)
+        self.heartbeat = FakeHeartbeat(self.remote_settings)
+        self.plugin.manager = FakeManager(self.heartbeat)
         self.played = []
 
     def tearDown(self):
@@ -152,6 +188,50 @@ class CloudVisionPluginTests(unittest.TestCase):
     def test_stereo_left_channel_is_sent(self):
         self.assertEqual(self.plugin._stereo_to_mono(b"\x01\x00\x02\x00\x03\x00\x04\x00"),
                          b"\x01\x00\x03\x00")
+
+    def test_settings_read_from_heartbeat_without_writing_cache(self):
+        self.heartbeat.settings["broadcast"] = "off"
+        self.assertEqual(self.plugin.get_settings()["broadcast"], "off")
+        saved = json.loads(self.settings_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["broadcast"], "normal")
+        self.assertEqual(self.heartbeat.apply_calls, [])
+
+    def test_settings_fall_back_to_cache_file_without_heartbeat(self):
+        self.remote_settings["imageConsent"] = False
+        save_device_settings(self.settings_file, self.remote_settings)
+        self.plugin.manager = None
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-file-fallback", "work_dir": str(self.work)}))
+        self.plugin._thread.join(timeout=2)
+        self.assertEqual(self.plugin._phase, "consent_disabled")
+        self.assertEqual(self.http.calls, [])
+        self.assertFalse(self.ws.connected)
+
+    def test_image_consent_disabled_skips_cloud_session(self):
+        self.remote_settings["imageConsent"] = False
+        self.plugin.startup()
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-no-consent", "work_dir": str(self.work)}))
+        self.plugin._thread.join(timeout=2)
+        self.assertEqual(self.plugin._phase, "consent_disabled")
+        self.assertEqual(self.http.calls, [])
+        self.assertFalse(self.ws.connected)
+
+    def test_voice_consent_disabled_skips_audio_upload(self):
+        self.remote_settings["voiceConsent"] = False
+        self.ws.auto_answer_done = True
+        self.plugin.startup()
+        self.plugin._capture_frames = lambda work_dir: ["Zm9v"] * 5
+        self.plugin._play_pcm = lambda pcm, rate: self.played.append((len(pcm), rate))
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-voice-off", "work_dir": str(self.work)}))
+        self.wait_phase("outcome_done")
+        self.assertFalse(any(op[0] == "binary" for op in self.ws.sent))
+        types = [op[1].get("type") for op in self.ws.sent if op[0] == "json"]
+        self.assertNotIn("audio_end", types)
+        self.plugin.on_event(Event(DOOR_CLOSED, 2.0,
+                                   {"session_id": "s-voice-off", "reason": "distance_returned"}))
+        self.wait_phase("ended")
 
     def test_video_mode_sends_observe_video(self):
         self.plugin.observe_mode = "video"

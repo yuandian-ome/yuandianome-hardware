@@ -24,6 +24,10 @@ from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from ..device_settings import (
+    DEFAULT_SETTINGS_PATH, load_device_settings,
+    normalize_device_settings, vision_playback_allowed,
+)
 from ..events import (
     DOOR_CLOSED, SESSION_FAILED, SESSION_STARTED, Event,
 )
@@ -71,6 +75,8 @@ class CloudVisionPlugin(Plugin):
         self.request_timeout_s = max(1.0, float(s.get("request_timeout_s", 10.0)))
         self.verify_tls = bool(s.get("verify_tls", True))
         self.status_path = Path(s.get("status_path", "/yuandianome/state/cloud-vision-status.json"))
+        settings_path = str(s.get("device_settings_path", "") or "").strip()
+        self.device_settings_path = Path(settings_path) if settings_path else Path(DEFAULT_SETTINGS_PATH)
         self._ws_factory = ws_factory or (lambda url, headers: WebSocketClient(
             url, headers=headers, timeout_s=self.request_timeout_s, verify_tls=self.verify_tls))
         self._http_post = http_post or self._post_json
@@ -194,6 +200,12 @@ class CloudVisionPlugin(Plugin):
         session_created = False
         try:
             self._set_phase("starting")
+            settings = self.get_settings()
+            if not bool(settings.get("imageConsent", True)):
+                # 设备设置「同意 -> 开关门时识别食材」已关闭：不连云端、不传视频
+                self._set_phase("consent_disabled")
+                log.info("cloud_vision: image consent disabled; skipping cloud session %s", session_id)
+                return
             started = self._start_cloud_session(session_id)
             self._session_no = str(started.get("sessionNo") or "")
             if not self._session_no:
@@ -261,6 +273,25 @@ class CloudVisionPlugin(Plugin):
 
     def _api(self, path: str) -> str:
         return self.base_url + path
+
+    # ------------------------------------------------------------------
+    # Device settings (播报 / 提醒 / 同意)
+    # ------------------------------------------------------------------
+    def get_settings(self) -> dict:
+        """Read the latest settings from the single owner (heartbeat_http).
+
+        Settings are pushed in the ``/ome/device/events`` response and applied
+        by heartbeat_http.  cloud_vision must not keep its own cache, write the
+        shared file or pull a second channel; when heartbeat_http is absent we
+        fall back to reading the cache file without writing it.
+        """
+        hb = self.manager.by_id.get("heartbeat_http") if self.manager is not None else None
+        if hb is not None and hasattr(hb, "get_device_settings"):
+            try:
+                return normalize_device_settings(hb.get_device_settings())
+            except Exception as exc:
+                log.debug("cloud_vision: read heartbeat device settings failed: %s", exc)
+        return load_device_settings(self.device_settings_path)
 
     def _ws_url(self, session_no: str) -> str:
         base = self.base_url
@@ -367,9 +398,13 @@ class CloudVisionPlugin(Plugin):
                     self._play_pcm(bytes(audio), 24000)
                 audio = bytearray()
                 if speak_kind == "question":
-                    self._set_phase("recording_answer")
-                    self._send_voice_answer(ws, work_dir)
-                    self._set_phase("answering")
+                    if bool(self.get_settings().get("voiceConsent", False)):
+                        self._set_phase("recording_answer")
+                        self._send_voice_answer(ws, work_dir)
+                        self._set_phase("answering")
+                    else:
+                        # 未授权「语音上云解析」：不上传录音，候选由 App 端确认
+                        log.info("cloud_vision: voice consent disabled; skipping answer upload")
                 speak_kind = None
                 continue
             if t == "question":
@@ -435,6 +470,9 @@ class CloudVisionPlugin(Plugin):
     def _play_pcm(self, pcm: bytes, rate: int) -> None:
         if not pcm:
             return
+        if not vision_playback_allowed(self.get_settings()):
+            log.debug("cloud_vision: playback muted by device settings (broadcast/nightMute)")
+            return
         timeout = max(5.0, len(pcm) / float(rate * 2) + 5.0)
         try:
             cp = subprocess.run(
@@ -459,6 +497,9 @@ class CloudVisionPlugin(Plugin):
         return bytes(left)
 
     def _send_voice_answer(self, ws, work_dir: Path) -> None:
+        if not bool(self.get_settings().get("voiceConsent", False)):
+            log.info("cloud_vision: voice consent disabled; refusing to upload microphone audio")
+            return
         if self._mic_rate != 16000:
             raise CloudVisionError("microphone sample rate is %s; need 16000" % self._mic_rate)
         path = work_dir / "audio.pcm"

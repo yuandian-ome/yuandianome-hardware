@@ -7,6 +7,8 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+from yuandianome.device_settings import save_device_settings
+from yuandianome.events import DOOR_CLOSED, DOOR_OPENED, Event
 from yuandianome.identity import read_board_serial
 from yuandianome.plugins.heartbeat_http import HeartbeatHttpPlugin, parse_iw_signal
 from yuandianome.plugins.registry import PluginRegistry
@@ -65,7 +67,7 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
             self.tmp_path.unlink()
         except OSError:
             pass
-        for suffix in (".bound", ".bound.tmp", ".tmp"):
+        for suffix in (".bound", ".bound.tmp", ".tmp", ".settings.json", ".settings.json.tmp"):
             try:
                 Path(str(self.tmp_path) + suffix).unlink()
             except OSError:
@@ -93,6 +95,7 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
             "firmware": "test-firmware",
             "status_path": str(self.tmp_path),
             "bound_state_path": str(self.tmp_path) + ".bound",
+            "settings_path": str(self.tmp_path) + ".settings.json",
         }
         settings.update(overrides)
         return HeartbeatHttpPlugin(settings)
@@ -105,6 +108,85 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
                     return True
             time.sleep(0.01)
         return False
+
+    def wait_for_event(self, server, event_type, timeout=2.0, start=0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with server.lock:
+                records = server.records[start:]
+            for record in records:
+                payload = json.loads(record["body"].decode("utf-8"))
+                if payload.get("type") == event_type:
+                    return payload
+            time.sleep(0.01)
+        return None
+
+    def event_types(self, server, start=0):
+        with server.lock:
+            records = server.records[start:]
+        return [json.loads(r["body"].decode("utf-8")).get("type") for r in records]
+
+    def test_door_events_report_and_respect_alert_door_switch(self):
+        server = self.serve()
+        plugin = self.make_plugin(server, interval_s=10.0)
+        plugin._read_wifi_signal = lambda: None
+        plugin.startup()
+        try:
+            self.assertTrue(plugin.wait_for_first_heartbeat(2.0))
+            self.assertIsNotNone(self.wait_for_event(server, "power"))
+            plugin.on_event(Event(DOOR_OPENED, 1.0, {"session_id": "sess-1"}))
+            opened = self.wait_for_event(server, "door_opened")
+            self.assertIsNotNone(opened)
+            self.assertEqual(opened["sessionNo"], "sess-1")
+            self.assertEqual(opened["deviceSn"], "be9045c51a6fdca2")
+            plugin.on_event(Event(DOOR_CLOSED, 2.0, {"session_id": "sess-1"}))
+            closed = self.wait_for_event(server, "door_closed")
+            self.assertIsNotNone(closed)
+            self.assertEqual(closed["sessionNo"], "sess-1")
+            time.sleep(0.2)
+            self.assertNotIn("abnormal_open", self.event_types(server))
+
+            plugin.apply_device_settings({"alertDoor": False})
+            with server.lock:
+                mark = len(server.records)
+            plugin.on_event(Event(DOOR_OPENED, 3.0, {"session_id": "sess-2"}))
+            time.sleep(0.25)
+            self.assertNotIn("door_opened", self.event_types(server, mark))
+            self.assertNotIn("abnormal_open", self.event_types(server, mark))
+        finally:
+            plugin.shutdown()
+
+    def test_power_and_last_gasp_reporting_respects_alert_power(self):
+        server = self.serve()
+        plugin = self.make_plugin(server, interval_s=10.0)
+        plugin._read_wifi_signal = lambda: None
+        plugin.startup()
+        try:
+            self.assertTrue(plugin.wait_for_first_heartbeat(2.0))
+            power = self.wait_for_event(server, "power")
+            self.assertIsNotNone(power)
+            self.assertEqual(power["power"], "wall_usb")
+            self.assertTrue(plugin.report_last_gasp())
+            last_gasp = self.wait_for_event(server, "last_gasp")
+            self.assertIsNotNone(last_gasp)
+        finally:
+            plugin.shutdown()
+
+    def test_alert_power_switch_off_suppresses_power_and_last_gasp(self):
+        server = self.serve()
+        save_device_settings(Path(str(self.tmp_path) + ".settings.json"),
+                             {"alertPower": False})
+        plugin = self.make_plugin(server, interval_s=10.0)
+        plugin._read_wifi_signal = lambda: None
+        plugin.startup()
+        try:
+            self.assertTrue(plugin.wait_for_first_heartbeat(2.0))
+            self.assertFalse(plugin.report_last_gasp())
+            time.sleep(0.15)
+            self.assertNotIn("power", self.event_types(server))
+            self.assertNotIn("last_gasp", self.event_types(server))
+        finally:
+            plugin.shutdown()
 
     def test_heartbeat_payload_headers_and_status_file(self):
         server = self.serve()
@@ -138,6 +220,35 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
         finally:
             plugin.shutdown()
         self.assertFalse(plugin._thread.is_alive())
+
+    def test_heartbeat_response_settings_are_stored(self):
+        server = self.serve(response_data={"settings": {
+            "broadcast": "off", "nightMute": False, "alertDoor": False,
+            "alertPower": True,
+            "imageConsent": False, "voiceConsent": True, "roommateAck": True,
+        }})
+        plugin = self.make_plugin(server)
+        plugin._read_wifi_signal = lambda: -50
+        plugin.startup()
+        try:
+            self.assertTrue(plugin.wait_for_first_heartbeat(2.0))
+            deadline = time.monotonic() + 2.0
+            settings = plugin.get_device_settings()
+            while time.monotonic() < deadline and settings.get("broadcast") != "off":
+                time.sleep(0.01)
+                settings = plugin.get_device_settings()
+            self.assertEqual(settings["broadcast"], "off")
+            self.assertFalse(settings["nightMute"])
+            self.assertFalse(settings["imageConsent"])
+            self.assertTrue(settings["voiceConsent"])
+            self.assertTrue(settings["alertPower"])
+            saved = json.loads((Path(str(self.tmp_path) + ".settings.json"))
+                               .read_text(encoding="utf-8"))
+            self.assertEqual(saved["broadcast"], "off")
+            self.assertFalse(saved["alertDoor"])
+            self.assertTrue(saved["roommateAck"])
+        finally:
+            plugin.shutdown()
 
     def test_board_serial_reader_handles_device_tree_nul(self):
         serial_file = _TMP / ("serial-%s" % uuid.uuid4().hex)
@@ -298,6 +409,60 @@ class HeartbeatHttpPluginTests(unittest.TestCase):
                 self.assertFalse(plugin._unbind_reset_done)
             finally:
                 plugin.shutdown()
+
+    def test_heartbeat_reports_diagnostics_for_self_check(self):
+        server = self.serve()
+
+        class Stub:
+            def __init__(self, **attrs):
+                self.__dict__.update(attrs)
+
+        class Manager:
+            def __init__(self):
+                self.capabilities = {
+                    "distance": Stub(latest_distance_cm=lambda: 3),
+                    "camera": Stub(running=True, recorder=Stub(pre_roll_s=4.0)),
+                    "microphone": Stub(running=False, recorder=Stub(pre_roll_s=4.0)),
+                }
+                self.by_id = {"speaker_alsa": Stub(aplay="aplay")}
+
+            def get(self, capability):
+                return self.capabilities.get(capability)
+
+        plugin = self.make_plugin(server)
+        plugin.manager = Manager()
+        plugin._read_wifi_signal = lambda: -62
+        plugin._read_storage_pct = lambda: 73
+        with patch("yuandianome.plugins.heartbeat_http.shutil.which",
+                   return_value="/usr/bin/aplay"):
+            plugin.startup()
+            try:
+                self.assertTrue(plugin.wait_for_first_heartbeat(2.0))
+                self.assertTrue(self.wait_for_records(server, 1))
+                with server.lock:
+                    payload = json.loads(server.records[0]["body"].decode("utf-8"))
+                self.assertEqual(payload["tofCm"], 3)
+                self.assertEqual(payload["storagePct"], 73)
+                self.assertEqual(payload["cameraStatus"], "normal")
+                self.assertEqual(payload["micStatus"], "abnormal")
+                self.assertEqual(payload["speakerStatus"], "normal")
+            finally:
+                plugin.shutdown()
+
+    def test_heartbeat_omits_unknown_plugin_status_without_manager(self):
+        server = self.serve()
+        plugin = self.make_plugin(server)
+        plugin._read_wifi_signal = lambda: None
+        plugin.startup()
+        try:
+            self.assertTrue(plugin.wait_for_first_heartbeat(2.0))
+            self.assertTrue(self.wait_for_records(server, 1))
+            with server.lock:
+                payload = json.loads(server.records[0]["body"].decode("utf-8"))
+            for key in ("cameraStatus", "micStatus", "speakerStatus", "tofCm"):
+                self.assertNotIn(key, payload)
+        finally:
+            plugin.shutdown()
 
     def test_plugin_is_discovered_and_default_entry_is_disabled(self):
         registry = PluginRegistry().discover()

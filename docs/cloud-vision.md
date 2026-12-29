@@ -45,6 +45,7 @@ door.closed
 ```
 
 - `device_sn` 留空时自动读板载序列号。`base_url` / `secret` 留空时如果启用了 `heartbeat_http`，会复用它的配置。
+- 设备功能设置（`imageConsent` / `voiceConsent` / `broadcast` / `nightMute`）统一由 `heartbeat_http` 在心跳回包中更新并持有；`cloud_vision` 只读该快照，不单独缓存、不写 `device-settings.json`，也不再额外调用设置拉取接口。未启用 `heartbeat_http` 时仅回退只读本地缓存文件。
 - `tenant_id` 改后会同时用于 REST 和 WS 握手。
 - `secret` 不要提交到仓库，只放 `/yuandianome/config.json`。
 - 默认 `enabled: false`，未填 `base_url` / `secret` / `device_sn` 时插件保持 idle，不会开始请求。
