@@ -436,9 +436,15 @@ class CloudVisionPlugin(Plugin):
                 raise CloudVisionError("server error: %s" % msg.get("message"))
 
     def _wait_for_door_and_end(self, ws) -> None:
+        last_ping = time.monotonic()
         while not self._door_closed.wait(0.5):
             if self._stop.is_set():
                 return
+            now = time.monotonic()
+            if now - last_ping >= 15.0:
+                last_ping = now
+                # 门一直开着时服务端可能长时间收不到消息，定期 ping 避免被空闲回收
+                ws.send_json({"type": "ping"})
         self._send_end_and_wait(ws)
 
     def _send_end_and_wait(self, ws) -> None:

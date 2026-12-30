@@ -1,4 +1,8 @@
 import unittest
+from unittest.mock import Mock, patch
+
+from yuandianome.config import AppConfig
+from yuandianome.main import _startup_baseline
 
 from yuandianome.calibration import CalibrationError, calibrate_closed_baseline
 from yuandianome.interfaces import DistanceReading
@@ -16,6 +20,17 @@ class Values:
 
 
 class CalibrationTests(unittest.TestCase):
+    @patch('yuandianome.main.calibrate_closed_baseline')
+    def test_retry_then_recover_or_stop(self, calibrate):
+        stop = Mock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = [False, False, True]
+        result = object()
+        calibrate.side_effect = [CalibrationError(), OSError(), result, CalibrationError()]
+        self.assertIs(_startup_baseline(AppConfig(), Values([]), 0.25, stop), result)
+        self.assertIsNone(_startup_baseline(AppConfig(), Values([]), 0.25, stop))
+        self.assertEqual([entry.args[0] for entry in stop.wait.call_args_list], [1, 2, 1])
+
     def test_median_of_startup_samples(self):
         src = Values([10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
         cal = calibrate_closed_baseline(src, samples=9, period_s=0, timeout_s=1)

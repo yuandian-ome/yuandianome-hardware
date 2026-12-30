@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+from math import isfinite
 from statistics import median
 from typing import Any
 
@@ -32,7 +33,12 @@ class DoorStateMachine:
 
     def __init__(self, baseline_mm: float = 14.0, open_delta_mm: float = 60.0,
                  close_delta_mm: float = 30.0, open_hold_s: float = 0.6,
-                 close_hold_s: float = 1.2, window_samples: int = 5):
+                 close_hold_s: float = 1.2, window_samples: int = 5,
+                 invalid_timeout_s: float = 10.0):
+        if not isfinite(invalid_timeout_s) or invalid_timeout_s <= 0:
+            raise ValueError("invalid_timeout_s must be finite and positive")
+        self.invalid_timeout_s = invalid_timeout_s
+        self._invalid_since: float | None = None
         if window_samples < 1:
             raise ValueError("window_samples must be >= 1")
         if close_delta_mm >= open_delta_mm:
@@ -66,14 +72,18 @@ class DoorStateMachine:
         """Consume one distance reading. Returns only state-transition events."""
         at = float(reading.timestamp if now is None else now)
         self.last_sample_at = at
-        if not bool(getattr(reading, "valid", False)) or getattr(reading, "distance_mm", None) is None:
-            # Missing data must not be treated as a closed door. Break any
-            # pending dwell and discard stale samples, but keep session state.
+        distance = getattr(reading, "distance_mm", None)
+        if not getattr(reading, "valid", False) or distance is None or not isfinite(float(distance)):
             self._samples.clear()
             self._clear_candidate()
+            if self._invalid_since is None:
+                self._invalid_since = at
+            if self.state is DoorState.OPEN and at - self._invalid_since >= self.invalid_timeout_s:
+                return self.force_end(at, "sensor_timeout")
             return None
 
-        self._samples.append(float(reading.distance_mm))
+        self._invalid_since = None
+        self._samples.append(float(distance))
         if len(self._samples) < self.window_samples:
             return None
         m = float(median(self._samples))

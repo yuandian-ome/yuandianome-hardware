@@ -105,6 +105,9 @@ class HeartbeatHttpPlugin(Plugin):
         self._last_ok_epoch: float | None = None
         self._last_attempt_epoch: float | None = None
         self._unbind_reset_done = False
+        self._last_status_key = None
+        self._last_status_saved_at = 0.0
+        self._status_refresh_s = 300.0
 
         self._event_queue: queue.Queue = queue.Queue()
         self._event_stop = threading.Event()
@@ -124,7 +127,7 @@ class HeartbeatHttpPlugin(Plugin):
         self._stop_event.clear()
         self._event_stop.clear()
         self._reporting_active = True
-        self._write_status()
+        self._write_status(force=True)
         self._thread = threading.Thread(target=self._worker, name="heartbeat-http", daemon=True)
         self._thread.start()
         if self.report_events:
@@ -438,13 +441,18 @@ class HeartbeatHttpPlugin(Plugin):
             return normalize_device_settings(self._device_settings)
 
     def apply_device_settings(self, raw) -> dict:
-        """Merge a settings snapshot, update memory and persist to disk."""
+        """Merge a settings snapshot, update memory and persist only when changed."""
         if isinstance(raw, Mapping) and isinstance(raw.get("settings"), Mapping):
             raw = raw.get("settings")
         with self._settings_lock:
-            merged = normalize_device_settings(raw, self._device_settings)
-            self._device_settings = merged
-        save_device_settings(self.settings_path, merged)
+            previous = normalize_device_settings(self._device_settings)
+            merged = normalize_device_settings(raw, previous)
+            changed = merged != previous
+            if changed:
+                self._device_settings = merged
+        # 心跳每 30s 返回同一份设置，未变化时不重复写 Flash
+        if changed:
+            save_device_settings(self.settings_path, merged)
         return merged
 
     def _reset_wifi_for_unbind(self) -> bool:
@@ -480,7 +488,13 @@ class HeartbeatHttpPlugin(Plugin):
             log.error("heartbeat_http: failed to reset WiFi after unbind: %s", exc)
             return False
 
-    def _write_status(self) -> None:
+    def _write_status(self, force: bool = False) -> None:
+        now = time.time()
+        key = (self.device_sn, self.url, self._last_result, self._last_error,
+               self._failures, self._was_bound)
+        if (not force and key == self._last_status_key
+                and (now - self._last_status_saved_at) < self._status_refresh_s):
+            return
         payload = {
             "device_sn": self.device_sn,
             "url": self.url,
@@ -491,13 +505,15 @@ class HeartbeatHttpPlugin(Plugin):
             "consecutive_failures": self._failures,
             "was_bound": self._was_bound,
             "interval_s": self.interval_s,
-            "updated_epoch": time.time(),
+            "updated_epoch": now,
         }
         try:
             self.status_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.status_path.with_name(self.status_path.name + ".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self.status_path)
+            self._last_status_key = key
+            self._last_status_saved_at = now
         except OSError as exc:
             log.warning("heartbeat_http: could not write status %s: %s", self.status_path, exc)
 

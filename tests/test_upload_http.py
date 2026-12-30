@@ -5,6 +5,9 @@ from pathlib import Path
 import threading
 import time
 import unittest
+import shutil
+import uuid
+from yuandianome.storage import FileStore
 
 from yuandianome.events import Event
 from yuandianome.plugins.upload_http import UploadHttpPlugin
@@ -83,6 +86,29 @@ class StreamingHttpUploadTests(unittest.TestCase):
         self.servers.append(s)
         return s
 
+    def test_restart_uploads_published_clip_without_saved_event(self):
+        server = self.serve()
+        root = Path(__file__).resolve().parent.parent / ".test_tmp" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, root)
+        store = FileStore(root / 'records', root / 'work')
+        store.track_uploads = True
+        clip = store.publish(store.work_dir, 'sid-restart', self.path, {})
+        for _ in range(2):
+            plugin = UploadHttpPlugin({
+                'url': 'http://127.0.0.1:%d/upload' % server.server_address[1],
+                'queue_path': str(root / 'queue.json'), 'status_path': str(root / 'status.json')})
+            plugin.records_dir = store.records_dir
+            plugin.startup()
+            try:
+                self.assertTrue(plugin.wait_until_idle(5))
+            finally:
+                plugin.shutdown()
+            self.assertEqual(len(server.records), 1)
+        self.assertEqual(server.records[0]['data'], self.data)
+        self.assertEqual(server.records[0]['headers']['X-Session-Id'], 'sid-restart')
+        self.assertFalse(clip.with_suffix('.mp4.pending').exists())
+
     def test_chunked_upload_preserves_bytes_and_headers(self):
         s = self.serve()
         url = "http://127.0.0.1:%d/upload?token=abc" % s.server_address[1]
@@ -118,7 +144,8 @@ class StreamingHttpUploadTests(unittest.TestCase):
                 pass
         plugin = UploadHttpPlugin({
             "url": "http://127.0.0.1:%d/upload" % s.server_address[1],
-            "headers": {"X-Client": "board"}, "chunk_bytes": 4096, "timeout_s": 3,
+            "headers": {"X-Client": "board"}, "device_sn": "test-board-1",
+            "chunk_bytes": 4096, "timeout_s": 3,
             "max_attempts": 1, "retry_base_s": 0.01,
             "queue_path": str(q), "status_path": str(st)})
         plugin.startup()
@@ -138,6 +165,7 @@ class StreamingHttpUploadTests(unittest.TestCase):
             self.assertEqual(status.get("pending"), 0)
             self.assertEqual(s.records[0]["data"], self.data)
             self.assertEqual(s.records[0]["headers"].get("X-Client"), "board")
+            self.assertEqual(s.records[0]["headers"].get("X-Ome-Device-Sn"), "test-board-1")
             self.assertEqual(s.records[0]["headers"].get("X-Session-Id"), "sid-1")
             self.assertEqual(s.records[0]["headers"].get("X-Filename"), self.path.name)
             self.assertEqual(json.loads(q.read_text())["jobs"], [])
@@ -176,6 +204,41 @@ class StreamingHttpUploadTests(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_failed_job_moves_behind_ready_uploads(self):
+        s = self.serve(fail_first=1)
+        q = _TMP / ("upload-fair-q-%s.json" % self._testMethodName)
+        st = _TMP / ("upload-fair-s-%s.json" % self._testMethodName)
+        plugin = UploadHttpPlugin({
+            "url": "http://127.0.0.1:%d/upload" % s.server_address[1],
+            "chunk_bytes": 4096, "timeout_s": 3, "max_attempts": 3,
+            "retry_base_s": 0.4, "retry_max_s": 0.4,
+            "queue_path": str(q), "status_path": str(st)})
+        plugin.startup()
+        try:
+            second_path = _TMP / ("upload-fair-second-%s.mp4" % self._testMethodName)
+            second_path.write_bytes(self.data)
+            plugin.on_event(Event("session.saved", 1.0, {
+                "session_id": "sid-fails-once", "path": str(self.path)}))
+            plugin.on_event(Event("session.saved", 1.0, {
+                "session_id": "sid-ready", "path": str(second_path)}))
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline and len(s.records) < 2:
+                time.sleep(0.01)
+            self.assertGreaterEqual(len(s.records), 2)
+            self.assertEqual(s.records[1]["headers"].get("X-Session-Id"), "sid-ready")
+            self.assertTrue(plugin.wait_until_idle(5))
+        finally:
+            plugin.shutdown()
+            for p in (q, st):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            try:
+                second_path.unlink()
+            except OSError:
+                pass
+
     def test_empty_url_is_idle_and_does_not_queue(self):
         plugin = UploadHttpPlugin({"url": "", "queue_path": str(_TMP / "unused-q.json")})
         plugin.startup()
@@ -194,7 +257,7 @@ class StreamingHttpUploadTests(unittest.TestCase):
         ]}), encoding="utf-8")
         plugin = UploadHttpPlugin({
             "url": "http://127.0.0.1:%d/upload" % s.server_address[1],
-            "chunk_bytes": 8192, "timeout_s": 3, "max_attempts": 1,
+            "chunk_bytes": 8192, "timeout_s": 3, "max_attempts": 5,
             "queue_path": str(q), "status_path": str(st)})
         plugin.startup()
         try:
@@ -204,6 +267,7 @@ class StreamingHttpUploadTests(unittest.TestCase):
             status = json.loads(st.read_text())
             self.assertEqual(status["last_result"], "ok")
             self.assertEqual(status["last_session_id"], "sid-persisted")
+            self.assertEqual(status["last_attempts"], 5)
             self.assertEqual(json.loads(q.read_text())["jobs"], [])
         finally:
             plugin.shutdown()

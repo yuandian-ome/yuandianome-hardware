@@ -6,10 +6,22 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
+from collections.abc import Callable, Iterable
 
 log = logging.getLogger(__name__)
+
+
+def sync_directory(directory: Path) -> None:
+    if os.name != 'posix':
+        return
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 class FileStore:
@@ -18,8 +30,28 @@ class FileStore:
         self.records_dir = Path(records_dir)
         self.work_dir = Path(work_dir)
         self.quota_bytes = int(quota_bytes)
+        self.track_uploads = False
+        self._publish_lock = threading.Lock()
+        self._protected_paths_provider: Callable[[], Iterable[str | Path]] | None = None
         self.records_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
+
+    def set_protected_paths_provider(self, provider: Callable[[], Iterable[str | Path]]) -> None:
+        self._protected_paths_provider = provider
+
+    def cleanup_staging(self) -> None:
+        cutoff = time.time() - 86400
+        for pattern in ('.yuandianome_*.mp4.part', 'yuandianome_*.json.tmp',
+                        'yuandianome_*.mp4.pending'):
+            for path in self.records_dir.glob('????-??-??/' + pattern):
+                try:
+                    if path.is_symlink() or path.parent.is_symlink() or path.stat().st_mtime > cutoff:
+                        continue
+                    if path.suffix == '.pending' and path.with_suffix('').exists():
+                        continue
+                    path.unlink()
+                except OSError as exc:
+                    log.warning('could not clean staging file %s: %s', path, exc)
 
     def new_work_dir(self, session_id: str) -> Path:
         path = self.work_dir / session_id
@@ -33,15 +65,26 @@ class FileStore:
     def total_bytes(self) -> int:
         return sum(p.stat().st_size for p in self._files())
 
-    def prune(self, protected: Path | None = None) -> list[Path]:
+    def prune(self, protected: Path | Iterable[Path] | None = None) -> list[Path]:
         removed: list[Path] = []
-        protected = protected.resolve() if protected else None
+        protected_paths: set[Path] = set()
+        if protected is not None:
+            values = [protected] if isinstance(protected, (str, Path)) else protected
+            protected_paths.update(Path(value).resolve() for value in values)
+        if self._protected_paths_provider is not None:
+            try:
+                protected_paths.update(Path(value).resolve()
+                                       for value in self._protected_paths_provider())
+            except Exception:
+                log.exception("quota: could not read protected upload queue; skipping prune")
+                return removed
         while True:
             files = self._files()
             total = sum(p.stat().st_size for p in files)
             if total <= self.quota_bytes:
                 break
-            victim = next((p for p in files if p.resolve() != protected), None)
+            victim = next((p for p in files if p.resolve() not in protected_paths
+                           and not p.with_suffix('.mp4.pending').exists()), None)
             if victim is None:
                 break
             try:
@@ -62,7 +105,10 @@ class FileStore:
     def publish(self, work_dir: Path, session_id: str, final_tmp: Path,
                 metadata: dict) -> Path:
         """Atomically move a finalized MP4 into records/YYYY-MM-DD and add metadata."""
-        work_dir = Path(work_dir)
+        with self._publish_lock:
+            return self._publish(session_id, final_tmp, metadata)
+
+    def _publish(self, session_id: str, final_tmp: Path, metadata: dict) -> Path:
         final_tmp = Path(final_tmp)
         date_label = time.strftime("%Y-%m-%d", time.localtime(metadata.get("started_epoch", time.time())))
         out_dir = self.records_dir / date_label
@@ -75,15 +121,12 @@ class FileStore:
         # r+b (rather than rb) is needed for fsync on Windows too.
         with open(staged, "r+b") as fh:
             os.fsync(fh.fileno())
+        if self.track_uploads:
+            target.with_suffix('.mp4.pending').touch()
+            sync_directory(self.records_dir)
+            sync_directory(out_dir)
         os.replace(staged, target)
-        try:
-            dirfd = os.open(out_dir, os.O_RDONLY)
-            try:
-                os.fsync(dirfd)
-            finally:
-                os.close(dirfd)
-        except OSError:
-            pass
+        sync_directory(out_dir)
         meta = dict(metadata)
         meta["saved_path"] = str(target)
         meta_path = target.with_suffix(".json")

@@ -78,6 +78,21 @@ class RollingCameraTests(unittest.TestCase):
         out = rec._concat(parts, work)
         self.assertEqual(out.read_bytes(), b"abcdefghi")
 
+    def test_active_session_spools_closed_segments_out_of_ring(self):
+        ring = _TMP / ("spool_" + uuid.uuid4().hex)
+        ring.mkdir()
+        work = _TMP / ("spool_work_" + uuid.uuid4().hex)
+        work.mkdir()
+        for i in range(4):
+            (ring / ("seg-%06d.ts" % i)).write_bytes(bytes([i]))
+        rec = self.make(ring)
+        rec._session_work = work
+        rec._session_base_name = "seg-000001.ts"
+        rec._spool_session_locked()
+        self.assertEqual([p.name for p in rec._session_spool], ["seg-000001.ts", "seg-000002.ts"])
+        self.assertEqual(sorted(p.name for p in ring.glob("seg-*.ts")), ["seg-000003.ts"])
+        self.assertEqual([p.read_bytes() for p in rec._session_spool], [b"\x01", b"\x02"])
+
     def test_default_camera_plugin_config_has_pre_roll(self):
         cfg = AppConfig()
         cam = next(e for e in cfg.plugins if e.id == "camera_rtsp")

@@ -43,7 +43,7 @@ DEFAULT_SPEAKER_SETTINGS = {
     "when": {"door.closed": {"reason": "distance_returned"}},
 }
 DEFAULT_UPLOAD_SETTINGS = {
-    "url": "", "headers": {}, "timeout_s": 30.0, "chunk_bytes": 65536,
+    "url": "", "headers": {}, "device_sn": "", "timeout_s": 30.0, "chunk_bytes": 65536,
     "max_attempts": 5, "retry_base_s": 2.0, "retry_max_s": 60.0,
     "method": "POST", "content_type": "video/mp4", "verify_tls": True,
     "queue_path": "/yuandianome/state/upload-queue.json",
@@ -136,6 +136,7 @@ class DoorSettings:
     auto_baseline: bool = True
     calibration_samples: int = 20
     calibration_timeout_s: float = 10.0
+    invalid_timeout_s: float = 10.0
 
     @classmethod
     def from_dict(cls, d: dict):
@@ -170,6 +171,9 @@ class RuntimeSettings:
     sample_period_s: float = 0.1
     max_record_s: float = 1800.0
     status_path: str = "/yuandianome/state/status.json"
+    # 状态文件写盘最小间隔，降低对嵌入式 Flash 的写入次数
+    status_interval_s: float = 5.0
+    log_path: str = "/yuandianome/logs/service.log"
     log_level: str = "INFO"
 
     @classmethod

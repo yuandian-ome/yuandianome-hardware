@@ -840,9 +840,8 @@ def _main(argv=None) -> int:
         print("removed: " + (", ".join(left) if left else "(none)"))
         print("now run: /etc/init.d/S99zwifimgr restart")
         return 0
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-                        stream=sys.stdout)
+    from .logging_utils import configure_logging
+    configure_logging("/yuandianome/logs/wifi.log", "INFO")
     stop = threading.Event()
 
     def on_signal(signum, _frame):

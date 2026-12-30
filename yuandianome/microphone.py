@@ -164,7 +164,8 @@ class AlsaMicrophoneRecorder:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=1.5)
                 except Exception:
-                    pass
+                    log.exception('microphone abort failed')
         self._finish_log()
         self._proc = None

@@ -7,8 +7,18 @@ PYTHON=/usr/bin/python3
 APP=/yuandianome/app
 PIDFILE=/yuandianome/state/wifi_manager.pid
 LOGFILE=/yuandianome/logs/wifi.log
+CONSOLELOG=/yuandianome/logs/wifi-console.log
 
 mkdir -p /yuandianome/state /yuandianome/logs /yuandianome/wifi
+
+rotate_console() {
+    [ -f "$CONSOLELOG" ] || return 0
+    size=$(wc -c < "$CONSOLELOG" 2>/dev/null || echo 0)
+    if [ "$size" -gt 2097152 ]; then
+        rm -f "$CONSOLELOG.1"
+        mv "$CONSOLELOG" "$CONSOLELOG.1"
+    fi
+}
 
 is_running() {
     [ -s "$PIDFILE" ] || return 1
@@ -22,8 +32,9 @@ start() {
     fi
     rm -f "$PIDFILE"
     cd "$APP" || return 1
+    rotate_console
     PYTHONPATH="$APP" PYTHONUNBUFFERED=1 nohup "$PYTHON" -m yuandianome.wifi_provision run \
-        >> "$LOGFILE" 2>&1 </dev/null &
+        >> "$CONSOLELOG" 2>&1 </dev/null &
     pid=$!
     echo "$pid" > "$PIDFILE"
     sleep 1
@@ -31,7 +42,7 @@ start() {
         echo "$NAME started (pid $pid)"
         return 0
     fi
-    echo "$NAME failed to start; see $LOGFILE"
+    echo "$NAME failed to start; see $LOGFILE / $CONSOLELOG"
     rm -f "$PIDFILE"
     return 1
 }

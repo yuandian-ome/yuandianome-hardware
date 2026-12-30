@@ -90,6 +90,20 @@ class DoorStateMachineTests(unittest.TestCase):
                 break
         self.assertIn("closed", [e.kind for e in events if e])
 
+    def test_timeout_latches_once_until_confirmed_return(self):
+        self.feed([100] * 20)
+        self.assertIsNone(self.sm.update(reading(None, 3, False)))
+        self.assertIsNone(self.sm.update(reading(100, 12)))
+        self.assertIsNone(self.sm.update(reading(None, 13, False)))
+        self.assertIsNone(self.sm.update(reading(None, 22, False)))
+        event = self.sm.update(reading(float('nan'), 23))
+        self.assertEqual((event.kind, event.reason), ('closed', 'sensor_timeout'))
+        self.assertIsNone(self.sm.update(reading(None, 40, False)))
+        self.feed([100] * 20, start=41)
+        self.assertEqual(self.sm.state, DoorState.LATCHED)
+        self.feed([14] * 25, start=44)
+        self.assertEqual(self.sm.state, DoorState.CLOSED)
+
     def test_max_duration_latches_until_door_returns(self):
         self.feed([14] * 6)
         t = 0.6

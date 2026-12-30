@@ -197,6 +197,7 @@ PYTHONPATH=. python3 -m yuandianome.wifi_provision reset
 - 触发：`session.saved` 事件；文件是最终 MP4（`records/YYYY-MM-DD/yuandianome_*.mp4`）。
 - 方式：HTTP/1.1 `Transfer-Encoding: chunked` 流式 `PUT`/`POST` 到 `upload_http.settings.url`。
 - 自动附加 `Idempotency-Key`（会话编号）、`X-Session-Id`、`X-Filename`、`Content-Disposition` 头。
+- 回看服务启用 `REPLAY_SERVICE_SECRET` 鉴权后，板端需提供同值密钥：在 `config.json` 的 `upload_http.settings.service_secret` 填写，或由启动环境注入同名环境变量 `REPLAY_SERVICE_SECRET`（插件自动附带 `X-Ome-Replay-Secret` 请求头，配置项优先于环境变量）。该密钥需与回看服务、后端 `OME_REPLAY_SERVICE_SECRET` 保持一致。
 - 队列持久化于 `/yuandianome/state/upload-queue.json`，失败按指数退避重试；最多尝试次数可配置。
 - 本仓库只负责上传；服务端的存储、回放或 `ome_media_asset` 入库由对应后台/视频服务实现。详见 [上传文档](docs/upload.md)。
 
@@ -241,7 +242,7 @@ python3 -m unittest discover -s tests
 
 ## 原型注意事项
 
-- 配网热点是开放热点（无密码，但 AP 客户端仅允许 DHCP/DNS/门户），以及部署级共享 `X-Ome-Device-Secret`，仅用于开发/原型。量产应增加配网阶段安全边界并改为每设备密钥。
+- 配网热点是开放热点（无密码，但 AP 客户端仅允许 DHCP/DNS/门户），共享 `X-Ome-Device-Secret` 仅作为旧样机/本地调试回退。后端已支持每设备独立密钥（`ome_device.device_secret_hash`）：通过 `POST /app-api/ome/device/secret/reset` 或运营后台重置接口获取设备密钥并写入 `settings.secret` 后，共享密钥对该设备失效；量产仍需补齐配网阶段安全边界。
 - 板端无 RTC 电池；掉电后时间可能回到 2021 年，长期部署建议 RTC 电池或 NTP。
 - 上电时门需处于关闭状态；若上电时开着门，关门后需要重启重新标定。
 - `rkipc` 常驻占用摄像头；当前录像是从它的 RTSP 抓流，摄像头硬件保持供电。

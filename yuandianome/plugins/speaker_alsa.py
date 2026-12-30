@@ -103,6 +103,10 @@ class AlsaSpeakerPlugin(Plugin):
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    log.warning('speaker process did not exit after kill')
 
 
 PLUGIN = AlsaSpeakerPlugin

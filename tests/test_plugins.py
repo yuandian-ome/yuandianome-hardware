@@ -3,7 +3,12 @@ from pathlib import Path
 import shutil
 import unittest
 import uuid
-from unittest.mock import patch
+import subprocess
+from unittest.mock import Mock, patch
+
+from yuandianome.camera import RtspCameraRecorder
+from yuandianome.microphone import AlsaMicrophoneRecorder
+from yuandianome.plugins.live_push_http import LivePushHttpPlugin
 
 from yuandianome.config import AppConfig, PluginEntry
 from yuandianome.events import Event
@@ -69,6 +74,29 @@ class DummyProc:
 
 
 class PluginFrameworkTests(unittest.TestCase):
+    def test_forced_shutdown_waits_after_kill(self):
+        for device in (RtspCameraRecorder(), AlsaMicrophoneRecorder(), AlsaSpeakerPlugin()):
+            with self.subTest(device=type(device).__name__):
+                proc = Mock()
+                device._proc = proc
+                proc.poll.return_value = None
+                proc.wait.side_effect = [subprocess.TimeoutExpired('capture', 1), -9]
+                if isinstance(device, AlsaSpeakerPlugin):
+                    device.shutdown()
+                else:
+                    device.abort()
+                proc.kill.assert_called_once()
+                self.assertEqual(proc.wait.call_count, 2)
+
+    def test_live_push_watchdog_reaps_killed_process(self):
+        plugin = LivePushHttpPlugin()
+        plugin.stop_grace_s = 0
+        proc = Mock()
+        proc.poll.return_value = None
+        plugin._watch_ffmpeg(proc, Mock())
+        proc.kill.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=2.0)
+
     def test_builtin_plugins_are_auto_discovered(self):
         registry = PluginRegistry().discover()
         for plugin_id in ("distance_vl53l1x", "camera_rtsp",

@@ -90,7 +90,8 @@ class YuandianomeController:
                  microphone: MicrophoneRecorder, finalizer, storage: FileStore,
                  detector: DoorStateMachine, max_record_s: float = 180.0,
                  status_path: str | None = None,
-                 event_sink: Callable[[Event], None] | None = None):
+                 event_sink: Callable[[Event], None] | None = None,
+                 status_interval_s: float = 5.0):
         self.distance = distance
         self.camera = camera
         self.microphone = microphone
@@ -99,6 +100,7 @@ class YuandianomeController:
         self.detector = detector
         self.max_record_s = float(max_record_s)
         self.status_path = Path(status_path) if status_path else None
+        self.status_interval_s = max(1.0, float(status_interval_s))
         self.session: ActiveSession | None = None
         self.last_reading: DistanceReading | None = None
         self.last_event: str | None = None
@@ -106,6 +108,8 @@ class YuandianomeController:
         self.last_error: str | None = None
         self._last_status_at = 0.0
         self._event_sink = event_sink or (lambda _event: None)
+        self._finalizer_threads: set[threading.Thread] = set()
+        self._finalizer_lock = threading.Lock()
         # A raw distance above threshold starts a speculative capture before
         # the median+hold decision is complete. It is promoted to a session
         # when the door confirms, or stopped/deleted if the candidate clears.
@@ -161,7 +165,7 @@ class YuandianomeController:
         if self.status_path is None:
             return
         now = time.monotonic() if now is None else now
-        if not force and (now - self._last_status_at) < 1.0:
+        if not force and (now - self._last_status_at) < self.status_interval_s:
             return
         self._last_status_at = now
         try:
@@ -328,7 +332,27 @@ class YuandianomeController:
             "audio_recorded": bool(audio_path and audio_path.exists()),
             "errors": list(s.errors),
         }
-        result: FinalizeResult = self.finalizer.finalize(s.work_dir)
+        # Detach the closed session immediately so the 10 Hz sensor loop remains
+        # responsive while ffmpeg and publication work runs in the background.
+        self.session = None
+        self._write_status(force=True)
+        worker = threading.Thread(
+            target=self._finalize_and_publish,
+            args=(s, metadata, at),
+            name="finalize-" + s.session_id,
+            daemon=True,
+        )
+        with self._finalizer_lock:
+            self._finalizer_threads.add(worker)
+        worker.start()
+
+    def _finalize_and_publish(self, s: ActiveSession, metadata: dict, at: float) -> None:
+        try:
+            result: FinalizeResult = self.finalizer.finalize(s.work_dir)
+        except Exception as exc:
+            error = "finalize raised %s: %s" % (type(exc).__name__, exc)
+            result = FinalizeResult(None, None, None, error)
+            log.exception("session finalizer raised; keeping raw work dir %s", s.work_dir)
         metadata["finalize_error"] = result.error
         if result.path:
             metadata["media_duration_s"] = result.duration_s
@@ -344,7 +368,7 @@ class YuandianomeController:
                            size_bytes=saved.stat().st_size,
                            media_duration_s=metadata["media_duration_s"],
                            door_open_duration_s=metadata["door_open_duration_s"],
-                           end_reason=reason)
+                           end_reason=metadata["end_reason"])
                 try:
                     shutil.rmtree(s.work_dir)
                 except OSError as exc:
@@ -362,8 +386,23 @@ class YuandianomeController:
                        reason="finalize_failed", error=self.last_error)
             log.error("SESSION FINALIZE FAILED id=%s error=%s (raw files kept in %s)",
                       s.session_id, self.last_error, s.work_dir)
-        self.session = None
         self._write_status(force=True)
+        with self._finalizer_lock:
+            self._finalizer_threads.discard(threading.current_thread())
+
+    def wait_for_finalizers(self, timeout: float = 5.0) -> None:
+        """Wait for detached finalize jobs, primarily for orderly shutdown/tests."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self._finalizer_lock:
+                workers = list(self._finalizer_threads)
+            if not workers:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            for worker in workers:
+                worker.join(min(remaining, 0.1))
 
     # ---------- public loop entry points ----------
     def handle(self, reading: DistanceReading, now: float | None = None) -> DoorEvent | None:
@@ -396,4 +435,5 @@ class YuandianomeController:
             self._finish_session("service_shutdown", now)
         if self._prearm is not None:
             self._cancel_prearm(now, "service_shutdown")
+        self.wait_for_finalizers()
         self._write_status(force=True, now=now)

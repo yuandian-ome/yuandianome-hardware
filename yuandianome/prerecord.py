@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections import deque
 from pathlib import Path
 import shutil
@@ -23,6 +24,78 @@ from .camera import CameraError, RtspCameraRecorder
 from .microphone import AlsaMicrophoneRecorder, MicrophoneError
 
 log = logging.getLogger(__name__)
+
+
+def _proc_cmdline(proc_root: Path, pid: int) -> list[str]:
+    try:
+        raw = (proc_root / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def _is_orphan_media_process(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    exe = os.path.basename(argv[0]).lower()
+    joined = " ".join(argv)
+    if "ffmpeg" in exe:
+        # 只清理本服务遗留的录制/抽帧进程，避免误杀板端其它工具。
+        return any(marker in joined for marker in (
+            "yuandianome", "seg-%06d.ts", "video.ts",
+            "rtsp://127.0.0.1", "rtsp://localhost",
+        ))
+    if exe == "arecord":
+        return any("S16_LE" in arg for arg in argv) or ("-t" in argv and "raw" in argv)
+    return False
+
+
+def cleanup_orphan_media_processes(proc_root: str = "/proc") -> list[int]:
+    """Kill stale ffmpeg/arecord left by a previous crashed supervisor/recorder.
+
+    The singleton lock only protects our own Python processes; an FFmpeg child
+    reparented to init would otherwise keep writing the ring dir or holding
+    /dev/video / ALSA open across restarts.
+    """
+    root = Path(proc_root)
+    if not root.is_dir():
+        return []
+    own_pid = os.getpid()
+    victims: dict[int, list[str]] = {}
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == own_pid:
+            continue
+        argv = _proc_cmdline(root, pid)
+        if _is_orphan_media_process(argv):
+            victims[pid] = argv
+    for pid, argv in victims.items():
+        try:
+            os.kill(pid, signal.SIGTERM)
+            log.warning("cleaning orphan media process pid=%s cmd=%s", pid, " ".join(argv))
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            log.warning("could not stop orphan media process pid=%s: %s", pid, exc)
+    if not victims:
+        return []
+    deadline = time.monotonic() + 1.0
+    remaining = set(victims)
+    while remaining and time.monotonic() < deadline:
+        for pid in list(remaining):
+            if not (root / str(pid)).exists():
+                remaining.discard(pid)
+        if remaining:
+            time.sleep(0.05)
+    for pid in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            log.warning("force-killed orphan media process pid=%s", pid)
+        except (ProcessLookupError, OSError):
+            pass
+    return sorted(victims)
 
 
 class RollingCameraRecorder:
@@ -50,8 +123,12 @@ class RollingCameraRecorder:
         self._log_handle = None
         self._session_work: Path | None = None
         self._session_base_name: str | None = None
+        self._session_spool: list[Path] = []
         self._fallback_active = False
         self._closed = False
+        self._started = False
+        self._last_ring_restart_at = 0.0
+        self._ring_restart_interval_s = 3.0
 
     @property
     def running(self) -> bool:
@@ -74,13 +151,67 @@ class RollingCameraRecorder:
             except OSError as exc:
                 log.warning("could not remove old pre-roll segment %s: %s", old, exc)
 
+    def _spool_session_locked(self) -> None:
+        """Move completed session segments out of tmpfs while the door is open."""
+        work = self._session_work
+        base_name = self._session_base_name
+        if work is None or base_name is None:
+            return
+        files = self._segments()
+        complete = files[:-1] if len(files) > 1 else []
+        spool_dir = work / "pre-roll-segments"
+        for segment in complete:
+            if segment.name < base_name:
+                try:
+                    segment.unlink()
+                except OSError:
+                    pass
+                continue
+            target = spool_dir / segment.name
+            if target.exists():
+                continue
+            try:
+                spool_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(segment), str(target))
+                self._session_spool.append(target)
+            except OSError as exc:
+                log.warning("could not spool active pre-roll segment %s: %s", segment, exc)
+
     def _prune_loop(self) -> None:
         while not self._prune_stop.wait(0.5):
             with self._lock:
                 if self._closed:
                     return
                 if self._session_work is None:
+                    self._ensure_ring_locked()
                     self._prune_locked()
+                else:
+                    self._spool_session_locked()
+
+    def _ensure_ring_locked(self) -> None:
+        """Restart a dead pre-roll FFmpeg while idle, mirroring microphone self-healing."""
+        if not self._started or self._closed:
+            return
+        proc = self._ring_proc
+        if proc is not None and proc.poll() is None:
+            return
+        now = time.monotonic()
+        if now - self._last_ring_restart_at < self._ring_restart_interval_s:
+            return
+        self._last_ring_restart_at = now
+        if proc is not None:
+            log.warning("pre-roll camera exited code=%s; restarting ring", proc.poll())
+            self._ring_proc = None
+        else:
+            log.warning("pre-roll camera is not running; restarting ring")
+        # 旧片段时间戳中断且文件名会从 seg-000000 重新开始，必须先清空避免拼接串帧
+        for segment in self._segments():
+            try:
+                segment.unlink()
+            except OSError as exc:
+                log.warning("could not remove stale ring segment %s: %s", segment, exc)
+        self._finish_log()
+        self._start_ring()
 
     def _start_ring(self) -> None:
         if self._closed or self.running:
@@ -101,7 +232,7 @@ class RollingCameraRecorder:
         try:
             self._ring_proc = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=self._log_handle, start_new_session=True)
+                stderr=self._log_handle)
             log.info("pre-roll camera pid=%s", self._ring_proc.pid)
         except Exception:
             log.exception("could not start continuous pre-roll camera")
@@ -117,6 +248,8 @@ class RollingCameraRecorder:
                     p.unlink()
                 except OSError:
                     pass
+            self._started = True
+            self._last_ring_restart_at = time.monotonic()
             self._start_ring()
             self._prune_thread = threading.Thread(target=self._prune_loop,
                                                   name="camera-preroll-prune", daemon=True)
@@ -135,6 +268,7 @@ class RollingCameraRecorder:
             wanted = max(1, int(round(self.pre_roll_s / self.segment_s)))
             base = complete[-wanted:]
             self._session_work = work_dir
+            self._session_spool = []
             self._fallback_active = self._ring_proc is None or self._ring_proc.poll() is not None \
                 or not base
             self._session_base_name = base[0].name if base else None
@@ -187,9 +321,12 @@ class RollingCameraRecorder:
                           if base_name is not None and p.name >= base_name]
                 log.warning("pre-roll did not rotate before timeout; using %d current segments",
                             len(chosen))
+            chosen = list(dict.fromkeys(self._session_spool + chosen))
+            chosen.sort(key=lambda p: p.name)
             path = self._concat(chosen, work)
             self._session_work = None
             self._session_base_name = None
+            self._session_spool = []
             return path
 
     def _concat(self, files: list[Path], work_dir: Path) -> Path | None:
@@ -229,6 +366,7 @@ class RollingCameraRecorder:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._started = False
             self._prune_stop.set()
             self._session_work = None
             self._session_base_name = None
@@ -288,6 +426,7 @@ class RollingMicrophoneRecorder:
         self._sink = None
         self._output: Path | None = None
         self._closed = False
+        self._restart_stop = threading.Event()
 
     @property
     def running(self) -> bool:
@@ -299,33 +438,63 @@ class RollingMicrophoneRecorder:
                 return
             self.fallback._configure()
             self._log_handle = open("/tmp/yuandianome-microphone-ring.log", "ab")
-            cmd = [self.fallback.arecord, "-D", self.fallback.device,
-                   "-f", "S16_LE", "-r", str(self.sample_rate),
-                   "-c", str(self.channels), "-t", "raw", "-"]
-            log.info("pre-roll microphone start: %s", " ".join(cmd))
-            self._proc = subprocess.Popen(
-                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=self._log_handle, bufsize=-1)
+            self._spawn_capture_locked()
             self._thread = threading.Thread(target=self._pump, name="microphone-preroll-pump",
                                            daemon=True)
             self._thread.start()
             log.info("pre-roll microphone pid=%s", self._proc.pid)
 
+    def _spawn_capture_locked(self) -> None:
+        cmd = [self.fallback.arecord, "-D", self.fallback.device,
+               "-f", "S16_LE", "-r", str(self.sample_rate),
+               "-c", str(self.channels), "-t", "raw", "-"]
+        log.info("pre-roll microphone start: %s", " ".join(cmd))
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=self._log_handle, bufsize=-1)
+
     def _pump(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
-            return
-        try:
-            while not self._closed:
-                chunk = proc.stdout.read(self.chunk_bytes)
-                if not chunk:
-                    break
+        while not self._closed:
+            proc = self._proc
+            if proc is None or proc.stdout is None:
+                break
+            try:
+                while not self._closed and proc.poll() is None:
+                    chunk = proc.stdout.read(self.chunk_bytes)
+                    if not chunk:
+                        break
+                    with self._lock:
+                        self._buf.append(chunk)
+                        if self._sink is not None:
+                            self._sink.write(chunk)
+            except Exception:
+                log.exception("pre-roll microphone reader failed")
+            if self._closed:
+                break
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            if self._restart_stop.wait(1.0) or self._closed:
+                break
+            try:
                 with self._lock:
-                    self._buf.append(chunk)
-                    if self._sink is not None:
-                        self._sink.write(chunk)
-        except Exception:
-            log.exception("pre-roll microphone reader failed")
+                    if self._closed:
+                        break
+                    self.fallback._configure()
+                    self._spawn_capture_locked()
+                    log.warning("pre-roll microphone capture restarted pid=%s", self._proc.pid)
+            except Exception:
+                log.exception("could not restart pre-roll microphone")
 
     def start(self, work_dir: Path) -> None:
         work_dir = Path(work_dir)
@@ -381,6 +550,7 @@ class RollingMicrophoneRecorder:
         self.abort()
         with self._lock:
             self._closed = True
+            self._restart_stop.set()
             proc, self._proc = self._proc, None
             thread, self._thread = self._thread, None
             log_handle, self._log_handle = self._log_handle, None

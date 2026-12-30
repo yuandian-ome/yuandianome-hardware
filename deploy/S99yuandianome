@@ -5,14 +5,30 @@ NAME=yuandianome
 PYTHON=/usr/bin/python3
 APP=/yuandianome/app
 CONFIG=/yuandianome/config.json
-PIDFILE=/yuandianome/state/yuandianome.pid
+PIDFILE=/run/yuandianome.pid
 LOGFILE=/yuandianome/logs/service.log
+SUPERLOG=/yuandianome/logs/supervisor.log
 
 mkdir -p /yuandianome/state /yuandianome/logs /yuandianome/records /yuandianome/work
 
+# 应用自身用 RotatingFileHandler 轮转 service.log；supervisor 的少量输出在这里启动前轮转
+rotate_log() {
+    f=$1
+    [ -f "$f" ] || return 0
+    size=$(wc -c < "$f" 2>/dev/null || echo 0)
+    if [ "$size" -gt 2097152 ]; then
+        rm -f "$f.3"
+        [ -f "$f.2" ] && mv "$f.2" "$f.3"
+        [ -f "$f.1" ] && mv "$f.1" "$f.2"
+        mv "$f" "$f.1"
+    fi
+}
+
 is_running() {
     [ -s "$PIDFILE" ] || return 1
-    kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+    pid=$(cat "$PIDFILE")
+    case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fxq yuandianome.supervisor
 }
 
 # User asked for the full speaker volume to test audibility.  ACODEC LINEOUT
@@ -27,7 +43,6 @@ start() {
         echo "$NAME already running (pid $(cat "$PIDFILE"))"
         return 0
     fi
-    rm -f "$PIDFILE"
     cd "$APP" || return 1
     # S99luckfoxconfigload creates /dev/i2c-2 from the saved I2C2_M0 config.
     # This script name sorts after it; the wait also covers slower boots.
@@ -41,38 +56,34 @@ start() {
         return 1
     fi
     apply_safe_speaker_volume
-    PYTHONPATH="$APP" PYTHONUNBUFFERED=1 nohup "$PYTHON" -m yuandianome \
-        --config "$CONFIG" run >> "$LOGFILE" 2>&1 </dev/null &
-    pid=$!
-    echo "$pid" > "$PIDFILE"
+    rotate_log "$SUPERLOG"
+    PYTHONPATH="$APP" PYTHONUNBUFFERED=1 nohup "$PYTHON" -m yuandianome.supervisor \
+        "$PIDFILE" "$CONFIG" >> "$SUPERLOG" 2>&1 </dev/null &
     sleep 1
-    if kill -0 "$pid" 2>/dev/null; then
+    if is_running; then
         echo "$NAME started (pid $pid)"
         return 0
     fi
-    echo "$NAME failed to start; see $LOGFILE"
-    rm -f "$PIDFILE"
+    echo "$NAME failed to start; see $SUPERLOG / $LOGFILE"
     return 1
 }
 
 stop() {
     if ! is_running; then
-        rm -f "$PIDFILE"
         echo "$NAME not running"
         return 0
     fi
-    pid=$(cat "$PIDFILE")
-    kill -TERM "$pid" 2>/dev/null
+    target=$pid
+    kill -TERM "$target" 2>/dev/null
     n=0
-    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 100 ]; do
+    while is_running && [ "$pid" = "$target" ] && [ "$n" -lt 100 ]; do
         sleep 0.2
         n=$((n + 1))
     done
-    if kill -0 "$pid" 2>/dev/null; then
-        echo "$NAME did not stop gracefully; SIGKILL"
-        kill -KILL "$pid" 2>/dev/null
+    if is_running && [ "$pid" = "$target" ]; then
+        echo "$NAME supervisor failed to stop; see $SUPERLOG"
+        return 1
     fi
-    rm -f "$PIDFILE"
     echo "$NAME stopped"
 }
 
@@ -88,7 +99,7 @@ status() {
 case "$1" in
     start) start ;;
     stop) stop ;;
-    restart) stop; start ;;
+    restart) stop && start ;;
     status) status ;;
     *) echo "Usage: $0 {start|stop|restart|status}"; exit 2 ;;
 esac

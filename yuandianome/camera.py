@@ -65,8 +65,7 @@ class RtspCameraRecorder:
                "-y", str(self._output)]
         log.info("camera start: %s", " ".join(cmd))
         self._proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
-                                      stdout=self._log_handle, stderr=subprocess.STDOUT,
-                                      start_new_session=True)
+                                      stdout=self._log_handle, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + self.ready_timeout_s
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
@@ -146,7 +145,8 @@ class RtspCameraRecorder:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=2.0)
                 except Exception:
-                    pass
+                    log.exception('camera abort failed')
         self._finish_log()
         self._proc = None

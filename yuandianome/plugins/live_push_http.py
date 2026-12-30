@@ -143,17 +143,19 @@ class LivePushHttpPlugin(Plugin):
 
     # ---------- status ----------
     def _update_status(self, **fields) -> None:
+        # 状态文件很小，写入和原子替换放在同一把锁内，避免两个会话并发更新时
+        # 共用同一个 .tmp 文件互相覆盖或 os.replace 找不到临时文件。
         with self._lock:
             self._status.update(fields)
             payload = dict(self._status)
             payload["updated_epoch"] = time.time()
-        try:
-            self.status_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.status_path.with_name(self.status_path.name + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self.status_path)
-        except OSError as exc:
-            log.warning("live_push_http: could not write status %s: %s", self.status_path, exc)
+            try:
+                self.status_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.status_path.with_name(self.status_path.name + ".tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self.status_path)
+            except OSError as exc:
+                log.warning("live_push_http: could not write status %s: %s", self.status_path, exc)
 
     # ---------- FFmpeg command ----------
     def _build_command(self) -> list[str]:
@@ -202,8 +204,9 @@ class LivePushHttpPlugin(Plugin):
         if proc.poll() is None:
             try:
                 proc.kill()
-            except OSError:
-                pass
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                log.exception('live push FFmpeg shutdown failed')
 
     # ---------- streaming ----------
     def _target(self, session_id: str) -> str:

@@ -9,27 +9,35 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 from pathlib import Path
 import signal
 import sys
+import threading
 import time
 
-from .calibration import calibrate_closed_baseline
+from .calibration import CalibrationError, calibrate_closed_baseline
+from .interfaces import DistanceReading
 from .config import AppConfig
 from .door import DoorStateMachine
 from .events import Event, SERVICE_STARTED, SERVICE_STOPPED
+from .logging_utils import configure_logging
 from .mux import MediaFinalizer
 from .plugins.registry import PluginError, PluginManager, PluginRegistry
+from .prerecord import cleanup_orphan_media_processes
 from .session import YuandianomeController
 from .storage import FileStore
 
 log = logging.getLogger("yuandianome")
 
 
-def build_plugin_manager(cfg: AppConfig) -> PluginManager:
+def build_plugin_manager(cfg: AppConfig, *, recover_uploads=False) -> PluginManager:
     registry = PluginRegistry().discover()
     manager = PluginManager(registry)
     manager.load(cfg.plugins)
+    upload = manager.by_id.get('upload_http')
+    if recover_uploads and upload is not None:
+        upload.records_dir = Path(cfg.storage.records_dir)
     manager.startup()
     return manager
 
@@ -50,6 +58,11 @@ def build_controller(cfg: AppConfig, manager: PluginManager,
                                audio_filter=cfg.finalize.audio_filter)
     store = FileStore(cfg.storage.records_dir, cfg.storage.work_dir,
                       cfg.storage.quota_bytes)
+    store.cleanup_staging()
+    upload_plugin = manager.by_id.get("upload_http")
+    if upload_plugin is not None and hasattr(upload_plugin, "protected_upload_paths"):
+        store.set_protected_paths_provider(upload_plugin.protected_upload_paths)
+        store.track_uploads = bool(upload_plugin.url)
     detector = DoorStateMachine(
         baseline_mm=baseline_mm,
         open_delta_mm=cfg.door.open_delta_mm,
@@ -57,38 +70,61 @@ def build_controller(cfg: AppConfig, manager: PluginManager,
         open_hold_s=cfg.door.open_hold_s,
         close_hold_s=cfg.door.close_hold_s,
         window_samples=cfg.door.window_samples,
+        invalid_timeout_s=cfg.door.invalid_timeout_s,
     )
     return YuandianomeController(distance, camera, microphone, finalizer, store, detector,
                             max_record_s=cfg.runtime.max_record_s,
                             status_path=cfg.runtime.status_path,
-                            event_sink=manager.emit)
+                            event_sink=manager.emit,
+                            status_interval_s=cfg.runtime.status_interval_s)
+
+
+def _startup_baseline(cfg, distance, read_timeout_s, stop):
+    delay = 1
+    while not stop.is_set():
+        try:
+            return calibrate_closed_baseline(
+                distance, samples=cfg.door.calibration_samples,
+                period_s=cfg.runtime.sample_period_s,
+                timeout_s=cfg.door.calibration_timeout_s,
+                read_timeout_s=read_timeout_s)
+        except (CalibrationError, OSError) as exc:
+            log.warning("baseline unavailable: %s; retry in %ds", exc, delay)
+            if stop.wait(delay):
+                return None
+            delay = min(30, delay * 2)
 
 
 def cmd_run(cfg: AppConfig) -> int:
-    logging.basicConfig(level=getattr(logging, cfg.runtime.log_level.upper(), logging.INFO),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
-    stop = {"flag": False}
+    configure_logging(cfg.runtime.log_path, cfg.runtime.log_level)
+    if os.name == "posix" and os.getpgrp() != os.getpid():
+        try:
+            os.setsid()
+        except OSError:
+            log.exception("could not create a dedicated service process group")
+    if os.name == "posix":
+        try:
+            cleanup_orphan_media_processes()
+        except Exception:
+            log.exception("orphan media cleanup failed")
+    stop = threading.Event()
 
     def on_signal(signum, _frame):
         log.info("signal %s received; stopping after saving current session if any", signum)
-        stop["flag"] = True
+        stop.set()
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     manager: PluginManager | None = None
     ctl: YuandianomeController | None = None
     try:
-        manager = build_plugin_manager(cfg)
+        manager = build_plugin_manager(cfg, recover_uploads=True)
         distance = manager.require("distance")
         read_timeout_s = float(getattr(distance, "timeout_s", 0.25))
         if cfg.door.auto_baseline:
-            cal = calibrate_closed_baseline(
-                distance,
-                samples=cfg.door.calibration_samples,
-                period_s=cfg.runtime.sample_period_s,
-                timeout_s=cfg.door.calibration_timeout_s,
-                read_timeout_s=read_timeout_s,
-            )
+            cal = _startup_baseline(cfg, distance, read_timeout_s, stop)
+            if cal is None or stop.is_set():
+                return 0
             baseline_mm = cal.baseline_mm
             log.info("BASELINE LEARNED assumed_closed=true median=%.1fmm samples=%d "
                      "spread=%.1fmm invalid=%d elapsed=%.2fs open_threshold=%.1fmm",
@@ -110,9 +146,12 @@ def cmd_run(cfg: AppConfig) -> int:
                  ",".join(manager.active_ids()))
         next_tick = time.monotonic()
         last_log = 0.0
-        while not stop["flag"]:
+        while not stop.is_set():
             try:
-                reading = ctl.distance.read(timeout_s=read_timeout_s)
+                try:
+                    reading = ctl.distance.read(timeout_s=read_timeout_s)
+                except OSError as exc:
+                    reading = DistanceReading(False, None, -1, time.monotonic(), error=str(exc))
                 now = time.monotonic()
                 ctl.handle(reading, now)
                 if now - last_log >= 5.0:
@@ -213,7 +252,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     cfg = AppConfig.load(args.config)
     if args.command == "run":
-        return cmd_run(cfg)
+        if os.name != "posix":
+            return cmd_run(cfg)
+        import fcntl
+        with open("/run/yuandianome-recorder.lock", "a") as recorder_lock:
+            try:
+                fcntl.flock(recorder_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("recorder already running", file=sys.stderr)
+                return 1
+            return cmd_run(cfg)
     if args.command == "distance":
         return cmd_distance(cfg, args.seconds)
     if args.command == "plugins":

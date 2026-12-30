@@ -48,6 +48,8 @@
       "settings": {
         "url": "",
         "headers": {},
+        "service_secret": "",
+        "device_sn": "",
         "timeout_s": 30.0,
         "chunk_bytes": 65536,
         "max_attempts": 5,
@@ -183,7 +185,8 @@
     "window_samples": 5,
     "auto_baseline": true,
     "calibration_samples": 20,
-    "calibration_timeout_s": 10.0
+    "calibration_timeout_s": 10.0,
+    "invalid_timeout_s": 10.0
   },
   "finalize": {
     "audio_warmup_s": 1.0,
@@ -200,6 +203,8 @@
     "sample_period_s": 0.1,
     "max_record_s": 1800.0,
     "status_path": "/yuandianome/state/status.json",
+    "status_interval_s": 5.0,
+    "log_path": "/yuandianome/logs/service.log",
     "log_level": "INFO"
   }
 }

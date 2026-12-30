@@ -4,6 +4,7 @@ import time
 import threading
 import unittest
 import uuid
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -93,7 +94,7 @@ class FakeDistance:
 
 
 class SessionTests(unittest.TestCase):
-    def make_controller(self, tmp, events, camera=None, event_sink=None, microphone=None):
+    def make_controller(self, tmp, events, camera=None, event_sink=None, microphone=None, finalizer=None):
         tmp = Path(tmp)
         self.sm = DoorStateMachine(baseline_mm=14, open_delta_mm=60, close_delta_mm=30,
                                    open_hold_s=0.5, close_hold_s=0.8, window_samples=3)
@@ -101,7 +102,7 @@ class SessionTests(unittest.TestCase):
         self.status = tmp / "state" / "status.json"
         return YuandianomeController(FakeDistance(), camera or FakeCamera(events),
                                 microphone or FakeMic(events),
-                                FakeFinalizer(events), self.store, self.sm, max_record_s=30,
+                                finalizer or FakeFinalizer(events), self.store, self.sm, max_record_s=30,
                                 status_path=str(self.status), event_sink=event_sink)
 
     def drive(self, ctl, values, t0):
@@ -128,6 +129,7 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(ctl.detector.state, DoorState.CLOSED)
             # mic must stop before camera; finalize happens only after both stops.
             self.assertEqual(events, ["camera.start", "mic.start", "mic.stop", "camera.stop", "finalize"])
+            ctl.wait_for_finalizers()
             files = list((Path(tmp) / "records").rglob("*.mp4"))
             self.assertEqual(len(files), 1)
             self.assertTrue(files[0].name.startswith("yuandianome_"))
@@ -135,6 +137,23 @@ class SessionTests(unittest.TestCase):
             meta = json.loads(next((Path(tmp) / "records").rglob("*.json")).read_text(encoding="utf-8"))
             self.assertEqual(meta["end_reason"], "distance_returned")
             self.assertTrue(meta["video_recorded"] and meta["audio_recorded"])
+
+    def test_finalizer_exception_clears_session_and_keeps_raw_work(self):
+        class RaisingFinalizer:
+            def finalize(self, _work):
+                raise RuntimeError("ffmpeg failed")
+
+        with temp_case() as tmp:
+            events = []
+            ctl = self.make_controller(tmp, events, finalizer=RaisingFinalizer())
+            t = self.drive(ctl, [14] * 8, 0.0)
+            t = self.drive(ctl, [100] * 20, t)
+            work = ctl.session.work_dir
+            self.drive(ctl, [14] * 35, t)
+            ctl.wait_for_finalizers()
+            self.assertIsNone(ctl.session)
+            self.assertIn("ffmpeg failed", ctl.last_error)
+            self.assertTrue(work.exists())
 
     def test_camera_failure_does_not_stop_microphone_side(self):
         with temp_case() as tmp:
@@ -146,6 +165,7 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(ctl.session.camera_started is False)
             self.assertTrue(ctl.session.microphone_started)
             self.drive(ctl, [14] * 35, t)
+            ctl.wait_for_finalizers()
             self.assertIsNone(ctl.session)
             self.assertEqual(events[-3:], ["mic.stop", "camera.stop", "finalize"])
 
@@ -156,6 +176,7 @@ class SessionTests(unittest.TestCase):
             self.drive(ctl, [14] * 8, 0.0)
             t = self.drive(ctl, [100] * 20, 0.8)
             ctl.shutdown(t)
+            ctl.wait_for_finalizers()
             self.assertIsNone(ctl.session)
             self.assertEqual(events[-3:], ["mic.stop", "camera.stop", "finalize"])
             self.assertEqual(len(list((Path(tmp) / "records").rglob("*.mp4"))), 1)
@@ -168,7 +189,9 @@ class SessionTests(unittest.TestCase):
             t = self.drive(ctl, [100] * 20, 0.8)
             self.assertIsNotNone(ctl.session)
             t = self.drive(ctl, [100] * 350, t)
+            ctl.wait_for_finalizers()
             self.assertIsNone(ctl.session)
+            ctl.wait_for_finalizers()
             self.assertEqual(ctl.detector.state, DoorState.LATCHED)
             self.assertEqual(events.count("finalize"), 1)
             self.assertEqual(len(list((Path(tmp) / "records").rglob("*.mp4"))), 1)
@@ -181,6 +204,7 @@ class SessionTests(unittest.TestCase):
             t = self.drive(ctl, [14] * 8, 0.0)
             t = self.drive(ctl, [100] * 20, t)
             t = self.drive(ctl, [14] * 35, t)
+            ctl.wait_for_finalizers()
             self.assertEqual([e.name for e in domain], [
                 "door.opened", "session.started", "door.closed", "session.saved"])
             sid = domain[0].data["session_id"]
@@ -198,6 +222,7 @@ class SessionTests(unittest.TestCase):
             t = self.drive(ctl, [14] * 8, 0.0)
             t = self.drive(ctl, [100] * 3, t)
             self.assertIsNone(ctl.session)
+            ctl.wait_for_finalizers()
             self.assertIsNotNone(ctl._prearm)
             self.assertTrue(ctl.status_dict()["prearm"])
             ctl._prearm.wait()
@@ -216,6 +241,7 @@ class SessionTests(unittest.TestCase):
                 ctl.handle(DistanceReading(True, 14, 9, t), t)
                 t += 0.1
             self.assertIsNone(ctl.session)
+            ctl.wait_for_finalizers()
             self.assertEqual(len(list((Path(tmp) / "records").rglob("*.mp4"))), 1)
             self.assertEqual(events.count("camera.start"), 1)
 
