@@ -732,6 +732,14 @@ class CloudVisionPlugin(Plugin):
     # ------------------------------------------------------------------
     def _capture_video(self, work_dir: Path) -> str:
         """Stream-copy a short H.265 MPEG-TS clip; no decode/encode on the board."""
+        replay = Path(str(self.settings.get("replay_video_path", "") or
+                          "/yuandianome/state/observe-replay.ts"))
+        if replay.exists():
+            raw = replay.read_bytes()
+            if raw:
+                log.warning("cloud_vision: replaying recorded observe clip %s (%d bytes)",
+                            replay, len(raw))
+                return base64.b64encode(raw).decode()
         if not self.rtsp_url:
             raise CloudVisionError("rtsp_url is not configured")
         urls = [self.rtsp_url]
