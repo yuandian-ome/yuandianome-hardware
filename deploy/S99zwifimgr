@@ -31,6 +31,10 @@ start() {
         return 0
     fi
     rm -f "$PIDFILE"
+    # Stable WiFi link: power-save can leave wlan0 associated but unable to
+    # pass traffic (gateway ARP incomplete). wifi_provision re-applies this
+    # after every association as well.
+    iw dev wlan0 set power_save off >/dev/null 2>&1 || true
     cd "$APP" || return 1
     rotate_console
     PYTHONPATH="$APP" PYTHONUNBUFFERED=1 nohup "$PYTHON" -m yuandianome.wifi_provision run \

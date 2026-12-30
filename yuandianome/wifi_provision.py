@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from hashlib import pbkdf2_hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import logging
 import os
@@ -39,6 +40,11 @@ AP_CHANNEL = 6
 STA_CONNECT_TIMEOUT_S = 22.0
 DHCP_TIMEOUT_S = 18.0
 LOST_CONNECTION_TIMEOUT_S = 90.0
+DNS_WATCHDOG_S = 10.0
+POWER_SAVE_CHECK_S = 60.0
+GATEWAY_CHECK_S = 15.0
+GATEWAY_FAIL_THRESHOLD = 2
+RESOLV_CONF = Path("/etc/resolv.conf")
 
 HOSTAPD = shutil.which("hostapd") or "/usr/bin/hostapd"
 DNSMASQ = shutil.which("dnsmasq") or "/usr/bin/dnsmasq"
@@ -195,6 +201,14 @@ def _run(cmd: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess:
     except (OSError, subprocess.TimeoutExpired) as exc:
         log.warning("command failed: %s: %s", " ".join(cmd), exc)
         return subprocess.CompletedProcess(cmd, 255, "", str(exc))
+
+
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
 
 
 def _terminate(proc: subprocess.Popen | None, wait_s: float = 2.0) -> None:
@@ -434,6 +448,7 @@ class WifiProvisioner:
         self.dnsmasq_config = self.wifi_dir / "dnsmasq.conf"
         self.scan_results: list[dict] = []
         self.last_error: str | None = None
+        self._dns_servers: list[str] = []
         self.stop_event: threading.Event | None = None
         self._pending = None
         self._pending_lock = threading.Lock()
@@ -562,6 +577,80 @@ class WifiProvisioner:
         _terminate(self.wpa_proc)
         self.wpa_proc = None
 
+    def _read_nameservers(self) -> list[str]:
+        try:
+            text = RESOLV_CONF.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return []
+        servers: list[str] = []
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "nameserver" and _is_ip_address(parts[1]):
+                if parts[1] not in servers:
+                    servers.append(parts[1])
+        return servers
+
+    def _ensure_resolv_conf(self) -> None:
+        """Restore the nameserver lines udhcpc's deconfig hook keeps removing.
+
+        BusyBox udhcpc strips /etc/resolv.conf every time it deconfigures the
+        interface, which happens on each manager restart and silently kills
+        DNS for the whole board.  Also self-heals malformed lines such as
+        ``nameserver nameserver 192.168.5.1``.
+        """
+        try:
+            current_text = RESOLV_CONF.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            current_text = ""
+        current = self._read_nameservers()
+        malformed = False
+        for line in current_text.splitlines():
+            parts = line.split()
+            if parts and parts[0] == "nameserver":
+                if len(parts) < 2 or not _is_ip_address(parts[1]):
+                    malformed = True
+                    break
+        if current and not malformed:
+            self._dns_servers = current
+            return
+        servers: list[str] = []
+        for raw in self._dns_servers:
+            parts = str(raw).split()
+            if not parts:
+                continue
+            candidate = parts[1] if len(parts) >= 2 and parts[0] == "nameserver" else parts[0]
+            if _is_ip_address(candidate) and candidate not in servers:
+                servers.append(candidate)
+        if not servers:
+            return
+        try:
+            RESOLV_CONF.write_text(
+                "".join("nameserver %s\n" % server for server in servers),
+                encoding="utf-8")
+            self._dns_servers = servers
+            log.info("restored DNS servers: %s", ", ".join(servers))
+        except OSError as exc:
+            log.warning("cannot restore DNS servers: %s", exc)
+
+    def _disable_power_save(self) -> None:
+        """WiFi power-save can leave wlan0 associated but unable to pass traffic."""
+        iw = shutil.which("iw")
+        if not iw:
+            return
+        cp = _run([iw, "dev", self.interface, "set", "power_save", "off"], timeout=4.0)
+        if cp.returncode != 0:
+            log.warning("could not disable WiFi power save: %s",
+                        (cp.stderr or cp.stdout or "").strip()[:200])
+
+    def _default_gateway(self) -> str | None:
+        cp = _run(["ip", "-4", "route", "show", "default"], timeout=3.0)
+        m = re.search(r"\bvia (\d+\.\d+\.\d+\.\d+)", cp.stdout or "")
+        return m.group(1) if m else None
+
+    def _gateway_reachable(self, gateway: str) -> bool:
+        cp = _run(["ping", "-c", "1", "-W", "2", "-I", self.interface, gateway], timeout=4.0)
+        return cp.returncode == 0
+
     def _station_connect(self, config_path: Path) -> bool:
         """Associate and obtain DHCP. Returns True only after both succeed."""
         self._stop_station()
@@ -594,6 +683,10 @@ class WifiProvisioner:
             log.warning("STA did not complete: state=%s", state)
             return False
 
+        # Associated: disable power save before DHCP so the interface does not
+        # go to sleep between association and lease renewal.
+        self._disable_power_save()
+
         try:
             self.udhcpc_proc = subprocess.Popen([UDHCPC, "-i", self.interface,
                                                  "-t", "3", "-T", "2", "-A", "3"])
@@ -606,6 +699,7 @@ class WifiProvisioner:
                 return False
             ip = self._ipv4_address()
             if ip and not ip.startswith("169.254."):
+                self._dns_servers = self._read_nameservers()
                 log.info("WiFi connected: ssid=%r ip=%s", (self._wpa_status() or {}).get("ssid", "?"), ip)
                 return True
             time.sleep(0.4)
@@ -637,6 +731,10 @@ class WifiProvisioner:
     def _monitor_station(self) -> None:
         """Wait until stop requested or connection has been lost for ~90s."""
         down_since = None
+        dns_checked_at = 0.0
+        link_checked_at = 0.0
+        power_checked_at = 0.0
+        gateway_failures = 0
         while self.stop_event is not None and not self.stop_event.is_set():
             if self.wpa_proc is None or self.wpa_proc.poll() is not None:
                 self.last_error = "WiFi 连接进程异常退出"
@@ -651,6 +749,27 @@ class WifiProvisioner:
             elif time.monotonic() - down_since >= LOST_CONNECTION_TIMEOUT_S:
                 self.last_error = "原来的 WiFi 连接不上了，已回到配网热点"
                 return
+            now = time.monotonic()
+            if now - dns_checked_at >= DNS_WATCHDOG_S:
+                dns_checked_at = now
+                self._ensure_resolv_conf()
+            if ok and now - power_checked_at >= POWER_SAVE_CHECK_S:
+                power_checked_at = now
+                self._disable_power_save()
+            if ok and now - link_checked_at >= GATEWAY_CHECK_S:
+                link_checked_at = now
+                gateway = self._default_gateway()
+                if gateway and not self._gateway_reachable(gateway):
+                    gateway_failures += 1
+                    log.warning("WiFi gateway %s unreachable (%d/%d); link may be stuck",
+                                gateway, gateway_failures, GATEWAY_FAIL_THRESHOLD)
+                    if gateway_failures >= GATEWAY_FAIL_THRESHOLD:
+                        log.warning("WiFi link stuck while associated; reassociating %s",
+                                    self.interface)
+                        _run([WPA_CLI, "-i", self.interface, "reassociate"], timeout=6.0)
+                        gateway_failures = 0
+                else:
+                    gateway_failures = 0
             time.sleep(0.5)
 
     def _start_portal(self, last_error: str | None = None) -> bool:
