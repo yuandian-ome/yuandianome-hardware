@@ -334,6 +334,23 @@ class CloudVisionPluginTests(unittest.TestCase):
         self.assertEqual(ws.json[-1]["type"], "audio_end")
         self.assertTrue(packets)
 
+    def test_answer_replay_clip_is_sent_as_mono_pcm(self):
+        clip = bytes(range(256)) * 12  # 3072 bytes = 1536 mono samples @ 16 kHz
+        replay = self.tmp / "answer-replay.pcm"
+        replay.write_bytes(clip)
+        self.plugin.settings["answer_replay_path"] = str(replay)
+        self.plugin.startup()
+        self.plugin._capture_frames = lambda work_dir: ["Zm9v"] * 5
+        self.install_fake_aplay()
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-replay", "work_dir": str(self.work)}))
+        self.wait_phase("outcome_done")
+        sizes = [op[1] for op in self.ws.sent if op[0] == "binary"]
+        self.assertEqual(sizes, [1920, 1152])
+        self.assertEqual(sum(sizes), len(clip))
+        types = [op[1].get("type") for op in self.ws.sent if op[0] == "json"]
+        self.assertIn("audio_end", types)
+
 
 if __name__ == "__main__":
     unittest.main()

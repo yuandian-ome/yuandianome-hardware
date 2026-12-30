@@ -664,6 +664,18 @@ class CloudVisionPlugin(Plugin):
             return
         if self._mic_rate != 16000:
             raise CloudVisionError("microphone sample rate is %s; need 16000" % self._mic_rate)
+        replay = Path(str(self.settings.get("answer_replay_path", "") or
+                          "/yuandianome/state/answer-replay.pcm"))
+        if replay.exists():
+            raw = replay.read_bytes()
+            if raw:
+                mono = raw if len(raw) % 2 == 0 else raw[:-1]
+                duration = len(mono) / (self._mic_rate * 2.0)
+                log.warning("cloud_vision: replaying recorded answer clip %s (%d bytes, %.2fs)",
+                            replay, len(mono), duration)
+                log.info("cloud_vision: answer recorded %.2fs (replay)", duration)
+                self._send_audio_answer(ws, mono)
+                return
         path = work_dir / "audio.pcm"
         if not path.exists():
             raise CloudVisionError("microphone file missing: %s" % path)
@@ -722,6 +734,9 @@ class CloudVisionPlugin(Plugin):
             log.warning("cloud_vision: no microphone answer data captured")
             ws.send_json({"type": "audio_end"})
             return
+        self._send_audio_answer(ws, mono)
+
+    def _send_audio_answer(self, ws, mono: bytes) -> None:
         for i in range(0, len(mono), _PCM_CHUNK):
             ws.send_binary(mono[i:i + _PCM_CHUNK])
         ws.send_json({"type": "audio_end"})
