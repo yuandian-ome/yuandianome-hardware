@@ -1,4 +1,5 @@
 import json
+import io
 import shutil
 import tempfile
 import threading
@@ -11,6 +12,40 @@ from yuandianome.device_settings import save_device_settings
 from yuandianome.events import DOOR_CLOSED, SESSION_STARTED, Event
 from yuandianome.plugins.cloud_vision import CloudVisionPlugin
 from yuandianome.ws_client import WebSocketTimeout
+
+
+class FakeAplayStdin:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def write(self, data):
+        self.owner.sink.extend(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.owner.closed = True
+
+
+class FakeAplay:
+    def __init__(self, on_wait=None):
+        self.sink = bytearray()
+        self.stdin = FakeAplayStdin(self)
+        self.stderr = io.BytesIO()
+        self.returncode = 0
+        self.closed = False
+        self._on_wait = on_wait
+
+    def wait(self, timeout=None):
+        if self._on_wait is not None:
+            cb, self._on_wait = self._on_wait, None
+            cb()
+        return 0
+
+    def kill(self):
+        pass
 
 
 class FakeHttp:
@@ -126,6 +161,14 @@ class CloudVisionPluginTests(unittest.TestCase):
         self.heartbeat = FakeHeartbeat(self.remote_settings)
         self.plugin.manager = FakeManager(self.heartbeat)
         self.played = []
+        self.streams = []
+
+    def install_fake_aplay(self, on_question_done=None):
+        def start():
+            proc = FakeAplay(on_question_done if len(self.streams) == 0 else None)
+            self.streams.append(proc)
+            return proc
+        self.plugin._start_audio_stream = start
 
     def tearDown(self):
         try:
@@ -146,22 +189,20 @@ class CloudVisionPluginTests(unittest.TestCase):
         self.plugin.startup()
         self.plugin._capture_frames = lambda work_dir: ["Zm9v"] * 5
 
-        def fake_play(pcm, rate):
-            self.played.append((len(pcm), rate))
+        def append_audio():
+            time.sleep(0.05)
+            with open(self.work / "audio.pcm", "ab") as fh:
+                # 16k stereo S16_LE: left channel 100, right channel 999
+                fh.write(b"\x64\x00\xe7\x03" * 4000)
 
-            def append_audio():
-                time.sleep(0.05)
-                with open(self.work / "audio.pcm", "ab") as fh:
-                    # 16k stereo S16_LE: left channel 100, right channel 999
-                    fh.write(b"\x64\x00\xe7\x03" * 4000)
-
-            threading.Thread(target=append_audio, daemon=True).start()
-
-        self.plugin._play_pcm = fake_play
+        self.install_fake_aplay(
+            lambda: threading.Thread(target=append_audio, daemon=True).start())
         self.plugin.on_event(Event(SESSION_STARTED, 1.0, {"session_id": "s1", "work_dir": str(self.work)}))
         self.wait_phase("outcome_done")
 
-        self.assertEqual(len(self.played), 2)
+        self.assertEqual(len(self.streams), 2)
+        self.assertEqual([len(p.sink) for p in self.streams], [400, 200])
+        self.assertTrue(all(p.closed for p in self.streams))
         # no end before DOOR_CLOSED
         self.assertFalse(any(op[0] == "json" and op[1].get("type") == "end" for op in self.ws.sent))
         self.plugin.on_event(Event(DOOR_CLOSED, 2.0, {"session_id": "s1", "reason": "distance_returned"}))
@@ -222,7 +263,7 @@ class CloudVisionPluginTests(unittest.TestCase):
         self.ws.auto_answer_done = True
         self.plugin.startup()
         self.plugin._capture_frames = lambda work_dir: ["Zm9v"] * 5
-        self.plugin._play_pcm = lambda pcm, rate: self.played.append((len(pcm), rate))
+        self.install_fake_aplay()
         self.plugin.on_event(Event(SESSION_STARTED, 1.0,
                                    {"session_id": "s-voice-off", "work_dir": str(self.work)}))
         self.wait_phase("outcome_done")
@@ -238,7 +279,7 @@ class CloudVisionPluginTests(unittest.TestCase):
         self.plugin.startup()
         captured = []
         self.plugin._capture_video = lambda work_dir: captured.append(work_dir) or "VklERU8="
-        self.plugin._play_pcm = lambda pcm, rate: None  # no speaker on the test host
+        self.install_fake_aplay()
         self.plugin.on_event(Event(SESSION_STARTED, 1.0,
                                    {"session_id": "s-video", "work_dir": str(self.work)}))
         self.wait_phase("outcome_done")
@@ -251,6 +292,47 @@ class CloudVisionPluginTests(unittest.TestCase):
                                    {"session_id": "s-video", "reason": "distance_returned"}))
         self.wait_phase("ended")
         self.assertEqual(self.plugin._last_ended["status"], "DONE")
+
+    def test_answer_vad_stops_after_silence(self):
+        self.plugin.answer_vad_enabled = True
+        self.plugin.answer_record_s = 2.0
+        self.plugin.vad_silence_s = 0.2
+        self.plugin.vad_onset_rms = 1000.0
+        self.plugin.vad_silence_rms = 500.0
+        self.plugin.vad_min_speech_s = 0.1
+        self.install_fake_aplay()
+        packets = []
+
+        def writer():
+            # 120ms quiet, 240ms speech (left=4000), 600ms quiet
+            seq = (b"\x00\x00\x00\x00" * 640 * 3
+                   + b"\xa0\x0f\x00\x00" * 640 * 6
+                   + b"\x00\x00\x00\x00" * 640 * 15)
+            step = 2560
+            with open(self.work / "audio.pcm", "ab") as fh:
+                for i in range(0, len(seq), step):
+                    fh.write(seq[i:i + step])
+                    fh.flush()
+                    time.sleep(0.04)
+
+        class RecordingWs:
+            def __init__(self):
+                self.json = []
+            def send_binary(self, data):
+                packets.append(len(data))
+            def send_json(self, obj):
+                self.json.append(obj)
+
+        ws = RecordingWs()
+        th = threading.Thread(target=writer, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        self.plugin._send_voice_answer(ws, self.work)
+        elapsed = time.monotonic() - t0
+        th.join(timeout=1)
+        self.assertLess(elapsed, 1.6)
+        self.assertEqual(ws.json[-1]["type"], "audio_end")
+        self.assertTrue(packets)
 
 
 if __name__ == "__main__":

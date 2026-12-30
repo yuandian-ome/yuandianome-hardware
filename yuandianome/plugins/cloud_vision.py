@@ -14,10 +14,13 @@ daemon thread per session.  It uses only the Python standard library.
 from __future__ import annotations
 
 import base64
+from array import array
 import json
 import logging
+import math
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Mapping
@@ -71,6 +74,11 @@ class CloudVisionPlugin(Plugin):
         self.frame_width = max(160, int(s.get("frame_width", 640)))
         self.frame_timeout_s = max(1.0, float(s.get("frame_timeout_s", 25.0)))
         self.answer_record_s = max(0.5, float(s.get("answer_record_s", 5.0)))
+        self.answer_vad_enabled = bool(s.get("answer_vad_enabled", True))
+        self.vad_silence_s = max(0.2, float(s.get("vad_silence_s", 0.8)))
+        self.vad_onset_rms = max(50.0, float(s.get("vad_onset_rms", 1600.0)))
+        self.vad_silence_rms = max(20.0, float(s.get("vad_silence_rms", 1200.0)))
+        self.vad_min_speech_s = max(0.1, float(s.get("vad_min_speech_s", 0.2)))
         self.turn_timeout_s = max(10.0, float(s.get("turn_timeout_s", 150.0)))
         self.request_timeout_s = max(1.0, float(s.get("request_timeout_s", 10.0)))
         self.verify_tls = bool(s.get("verify_tls", True))
@@ -198,6 +206,9 @@ class CloudVisionPlugin(Plugin):
     def _run_session(self, session_id: str, work_dir: Path) -> None:
         ws = None
         session_created = False
+        capture_thread = None
+        capture_result: dict[str, Any] = {}
+        t_session = time.monotonic()
         try:
             self._set_phase("starting")
             settings = self.get_settings()
@@ -206,13 +217,31 @@ class CloudVisionPlugin(Plugin):
                 self._set_phase("consent_disabled")
                 log.info("cloud_vision: image consent disabled; skipping cloud session %s", session_id)
                 return
+
+            # 视频采集与 start/WS/Qwen 建连并行：不再等连接完成后才开始录 1.5s 片段。
+            if self.observe_mode == "video":
+                def _capture_worker() -> None:
+                    try:
+                        capture_result["value"] = self._capture_video(work_dir)
+                    except Exception as cap_exc:  # noqa: BLE001
+                        capture_result["error"] = cap_exc
+                    capture_result["elapsed"] = time.monotonic() - t_session
+
+                capture_thread = threading.Thread(
+                    target=_capture_worker, name="cloud-vision-capture-" + session_id, daemon=True)
+                capture_thread.start()
+
+            t0 = time.monotonic()
             started = self._start_cloud_session(session_id)
+            log.info("cloud_vision: timing start_api=%.2fs total=%.2fs",
+                     time.monotonic() - t0, time.monotonic() - t_session)
             self._session_no = str(started.get("sessionNo") or "")
             if not self._session_no:
                 raise CloudVisionError("start response did not contain sessionNo")
             self._write_status()
             session_created = True
 
+            t0 = time.monotonic()
             self._set_phase("connecting")
             ws = self._ws_factory(self._ws_url(self._session_no),
                                   {"X-Ome-Device-Secret": self.secret, "tenant-id": self.tenant_id})
@@ -220,19 +249,45 @@ class CloudVisionPlugin(Plugin):
             self._ws = ws
             ws.send_json(self._hello())
             self._wait_for_type(ws, "ready", timeout=30.0)
+            log.info("cloud_vision: timing ws_ready=%.2fs total=%.2fs",
+                     time.monotonic() - t0, time.monotonic() - t_session)
             self._set_phase("ready")
 
             if self.observe_delay_s:
                 time.sleep(self.observe_delay_s)
             self._set_phase("capturing")
             if self.observe_mode == "video":
-                video_b64 = self._capture_video(work_dir)
+                if capture_thread is not None:
+                    capture_thread.join(timeout=self.video_timeout_s + 5.0)
+                if "error" in capture_result:
+                    raise capture_result["error"]
+                video_b64 = str(capture_result.get("value") or "")
+                if not video_b64:
+                    raise CloudVisionError("video clip capture did not complete")
+                log.info("cloud_vision: timing capture_done=%.2fs (parallel) total=%.2fs",
+                         float(capture_result.get("elapsed", 0.0)), time.monotonic() - t_session)
                 self._set_phase("observing")
-                ws.send_json({"type": "observe", "video": video_b64})
+                payload = {"type": "observe", "video": video_b64}
+                hint = self._action_hint()
+                if hint:
+                    payload["actionHint"] = hint
+                    log.info("cloud_vision: sending observe with actionHint=%s", hint)
+                t0 = time.monotonic()
+                ws.send_json(payload)
+                log.info("cloud_vision: timing observe_sent=%.2fs total=%.2fs",
+                         time.monotonic() - t0, time.monotonic() - t_session)
             else:
                 frames = self._capture_frames(work_dir)
                 self._set_phase("observing")
-                ws.send_json({"type": "observe", "frames": frames})
+                payload = {"type": "observe", "frames": frames}
+                hint = self._action_hint()
+                if hint:
+                    payload["actionHint"] = hint
+                    log.info("cloud_vision: sending observe with actionHint=%s", hint)
+                t0 = time.monotonic()
+                ws.send_json(payload)
+                log.info("cloud_vision: timing observe_sent=%.2fs total=%.2fs",
+                         time.monotonic() - t0, time.monotonic() - t_session)
             self._converse(ws, work_dir)
             self._set_phase("outcome_done")
 
@@ -292,6 +347,24 @@ class CloudVisionPlugin(Plugin):
             except Exception as exc:
                 log.debug("cloud_vision: read heartbeat device settings failed: %s", exc)
         return load_device_settings(self.device_settings_path)
+
+    def _action_hint(self) -> str | None:
+        """Optional debug override sent as `actionHint` to the backend.
+
+        The backend only falls back to actionHint when its frame-motion
+        direction check cannot tell put_in from take_out, so normal automatic
+        detection is unchanged.
+        """
+        path = Path(str(self.settings.get("sim_action_path", "") or
+                        "/yuandianome/state/sim-action.json"))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        hint = str(raw.get("action_hint") or "").strip()
+        return hint if hint in ("put_in", "take_out") else None
 
     def _ws_url(self, session_no: str) -> str:
         base = self.base_url
@@ -362,78 +435,143 @@ class CloudVisionPlugin(Plugin):
             if want == "ready" and t == "text_delta":
                 continue
 
+    def _start_audio_stream(self):
+        if not vision_playback_allowed(self.get_settings()):
+            log.debug("cloud_vision: playback muted by device settings (broadcast/nightMute)")
+            return None
+        try:
+            return subprocess.Popen(
+                [self.aplay, "-q", "-D", self.speaker_device, "-f", "S16_LE",
+                 "-r", "24000", "-c", "1", "-t", "raw", "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cloud_vision: speaker stream start failed: %s", exc)
+            return None
+
+    def _finish_audio_stream(self, proc, kind: str | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=15.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            log.warning("cloud_vision: aplay stream timeout (kind=%s); killed", kind)
+        err = b""
+        try:
+            if proc.stderr is not None:
+                err = proc.stderr.read() or b""
+        except Exception:
+            pass
+        if proc.returncode not in (0, None):
+            log.warning("cloud_vision: aplay failed rc=%s: %s", proc.returncode,
+                        err.decode("utf-8", "replace")[-300:])
+
     def _converse(self, ws, work_dir: Path) -> None:
-        audio = bytearray()
         speak_kind = None
+        aplay_proc = None
+        speak_bytes = 0
+        speak_started = None
         deadline = time.monotonic() + self.turn_timeout_s
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise CloudVisionError("vision conversation timed out")
-            try:
-                kind, payload = ws.recv(timeout=min(1.0, left))
-            except WebSocketTimeout:
-                if self._stop.is_set():
-                    raise CloudVisionError("service shutting down")
-                continue
-            except WebSocketClosed as exc:
-                raise CloudVisionError(str(exc)) from exc
-            if kind == "binary":
-                audio.extend(payload)
-                continue
-            try:
-                msg = json.loads(payload)
-            except ValueError:
-                continue
-            t = msg.get("type")
-            deadline = time.monotonic() + self.turn_timeout_s
-            if t == "text_delta":
-                continue
-            if t == "speak_start":
-                audio = bytearray()
-                speak_kind = msg.get("kind")
-                continue
-            if t == "speak_done":
-                if audio:
-                    self._play_pcm(bytes(audio), 24000)
-                audio = bytearray()
-                if speak_kind == "question":
-                    if bool(self.get_settings().get("voiceConsent", False)):
-                        self._set_phase("recording_answer")
-                        self._send_voice_answer(ws, work_dir)
-                        self._set_phase("answering")
-                    else:
-                        # 未授权「语音上云解析」：不上传录音，候选由 App 端确认
-                        log.info("cloud_vision: voice consent disabled; skipping answer upload")
-                speak_kind = None
-                continue
-            if t == "question":
-                self._last_question = msg.get("question")
-                self._set_phase("question")
-                self._write_status()
-                continue
-            if t == "answer_ack":
-                self._last_candidate = msg
-                self._write_status()
-                if msg.get("status") == "cancelled":
-                    self._set_phase("cancelled")
-                continue
-            if t == "answer_done":
-                self._set_phase("answer_done")
-                return
-            if t == "candidate":
-                self._last_candidate = msg
-                self._write_status()
-                self._set_phase("recognized")
-                return
-            if t == "aborted":
-                self._set_phase("aborted")
-                return
-            if t == "ended":
-                self._last_ended = msg
-                return
-            if t == "error":
-                raise CloudVisionError("server error: %s" % msg.get("message"))
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise CloudVisionError("vision conversation timed out")
+                try:
+                    kind, payload = ws.recv(timeout=min(1.0, left))
+                except WebSocketTimeout:
+                    if self._stop.is_set():
+                        raise CloudVisionError("service shutting down")
+                    continue
+                except WebSocketClosed as exc:
+                    raise CloudVisionError(str(exc)) from exc
+                if kind == "binary":
+                    # Stream PCM into aplay as soon as chunks arrive instead of
+                    # buffering the whole utterance until speak_done.
+                    if aplay_proc is not None and aplay_proc.stdin is not None:
+                        try:
+                            aplay_proc.stdin.write(payload)
+                            aplay_proc.stdin.flush()
+                            speak_bytes += len(payload)
+                        except (BrokenPipeError, OSError, ValueError) as exc:
+                            log.warning("cloud_vision: aplay stream write failed: %s", exc)
+                            aplay_proc = None
+                    continue
+                try:
+                    msg = json.loads(payload)
+                except ValueError:
+                    continue
+                t = msg.get("type")
+                deadline = time.monotonic() + self.turn_timeout_s
+                if t == "text_delta":
+                    continue
+                if t == "speak_start":
+                    if aplay_proc is not None:
+                        self._finish_audio_stream(aplay_proc, speak_kind)
+                    speak_kind = msg.get("kind")
+                    speak_bytes = 0
+                    speak_started = time.monotonic()
+                    aplay_proc = self._start_audio_stream()
+                    continue
+                if t == "speak_done":
+                    if aplay_proc is not None:
+                        self._finish_audio_stream(aplay_proc, speak_kind)
+                        aplay_proc = None
+                    if speak_started is not None:
+                        log.info("cloud_vision: speak kind=%s bytes=%d elapsed=%.2fs (streamed)",
+                                 speak_kind, speak_bytes, time.monotonic() - speak_started)
+                    if speak_kind == "question":
+                        if bool(self.get_settings().get("voiceConsent", False)):
+                            self._set_phase("recording_answer")
+                            self._send_voice_answer(ws, work_dir)
+                            self._set_phase("answering")
+                        else:
+                            # 未授权「语音上云解析」：不上传录音，候选由 App 端确认
+                            log.info("cloud_vision: voice consent disabled; skipping answer upload")
+                    speak_kind = None
+                    continue
+                if t == "question":
+                    self._last_question = msg.get("question")
+                    self._set_phase("question")
+                    self._write_status()
+                    continue
+                if t == "answer_ack":
+                    self._last_candidate = msg
+                    self._write_status()
+                    if msg.get("status") == "cancelled":
+                        self._set_phase("cancelled")
+                    continue
+                if t == "answer_done":
+                    self._set_phase("answer_done")
+                    return
+                if t == "candidate":
+                    self._last_candidate = msg
+                    self._write_status()
+                    self._set_phase("recognized")
+                    return
+                if t == "aborted":
+                    self._set_phase("aborted")
+                    return
+                if t == "ended":
+                    self._last_ended = msg
+                    return
+                if t == "error":
+                    raise CloudVisionError("server error: %s" % msg.get("message"))
+        finally:
+            if aplay_proc is not None:
+                try:
+                    aplay_proc.kill()
+                except Exception:
+                    pass
 
     def _wait_for_door_and_end(self, ws) -> None:
         last_ping = time.monotonic()
@@ -502,6 +640,24 @@ class CloudVisionPlugin(Plugin):
             left.extend(raw[i:i + 2])
         return bytes(left)
 
+    @staticmethod
+    def _left_rms(stereo_frame: bytes) -> float:
+        """RMS of the left channel in one stereo S16_LE frame chunk."""
+        usable = len(stereo_frame) - (len(stereo_frame) % 4)
+        if usable <= 0:
+            return 0.0
+        samples = array("h")
+        samples.frombytes(stereo_frame[:usable])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        left = samples[0::2]
+        if not left:
+            return 0.0
+        total = 0.0
+        for value in left:
+            total += float(value) * float(value)
+        return math.sqrt(total / len(left))
+
     def _send_voice_answer(self, ws, work_dir: Path) -> None:
         if not bool(self.get_settings().get("voiceConsent", False)):
             log.info("cloud_vision: voice consent disabled; refusing to upload microphone audio")
@@ -512,9 +668,18 @@ class CloudVisionPlugin(Plugin):
         if not path.exists():
             raise CloudVisionError("microphone file missing: %s" % path)
         start = path.stat().st_size
-        deadline = time.monotonic() + self.answer_record_s
+        record_started = time.monotonic()
+        deadline = record_started + self.answer_record_s
         buf = bytearray()
         pos = start
+        vad_enabled = self.answer_vad_enabled
+        frame_bytes = int(self._mic_rate * 0.04) * 4  # 40 ms stereo S16_LE
+        frame_s = 0.04
+        pending = bytearray()
+        speaking = False
+        speech_s = 0.0
+        silence_s = 0.0
+        vad_stopped = False
         while time.monotonic() < deadline and not self._stop.is_set():
             try:
                 with open(path, "rb") as fh:
@@ -525,7 +690,33 @@ class CloudVisionPlugin(Plugin):
             if chunk:
                 buf.extend(chunk)
                 pos += len(chunk)
+                if vad_enabled:
+                    pending.extend(chunk)
+                    while len(pending) >= frame_bytes:
+                        frame = bytes(pending[:frame_bytes])
+                        del pending[:frame_bytes]
+                        rms = self._left_rms(frame)
+                        if not speaking:
+                            if rms >= self.vad_onset_rms:
+                                speaking = True
+                                speech_s += frame_s
+                                silence_s = 0.0
+                        else:
+                            if rms < self.vad_silence_rms:
+                                silence_s += frame_s
+                            else:
+                                silence_s = 0.0
+                                speech_s += frame_s
+                            if (speech_s >= self.vad_min_speech_s
+                                    and silence_s >= self.vad_silence_s):
+                                vad_stopped = True
+                                break
+                    if vad_stopped:
+                        break
             time.sleep(0.05)
+        recorded_s = len(buf) / float(self._mic_rate * 4)
+        log.info("cloud_vision: answer recorded %.2fs (vad=%s, stop=%s, speech=%.2fs, silence=%.2fs)",
+                 recorded_s, "on" if vad_enabled else "off", vad_stopped, speech_s, silence_s)
         mono = self._stereo_to_mono(bytes(buf))
         if not mono:
             log.warning("cloud_vision: no microphone answer data captured")
@@ -543,6 +734,22 @@ class CloudVisionPlugin(Plugin):
         """Stream-copy a short H.265 MPEG-TS clip; no decode/encode on the board."""
         if not self.rtsp_url:
             raise CloudVisionError("rtsp_url is not configured")
+        urls = [self.rtsp_url]
+        fallback = str(self.settings.get("fallback_rtsp_url", "") or "").strip()
+        if fallback and fallback not in urls:
+            urls.append(fallback)
+        last_err: CloudVisionError | None = None
+        for index, url in enumerate(urls):
+            try:
+                return self._capture_video_from(url, work_dir)
+            except CloudVisionError as exc:
+                last_err = exc
+                if index + 1 < len(urls):
+                    log.warning("cloud_vision: video capture failed from %s: %s; retrying %s",
+                                url, exc, urls[index + 1])
+        raise last_err or CloudVisionError("video clip capture failed")
+
+    def _capture_video_from(self, rtsp_url: str, work_dir: Path) -> str:
         out = Path(work_dir) / "vision_video"
         out.mkdir(parents=True, exist_ok=True)
         path = out / "observe.ts"
@@ -550,7 +757,7 @@ class CloudVisionPlugin(Plugin):
             path.unlink()
         cmd = [self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
                "-analyzeduration", "0", "-probesize", "4096",
-               "-rtsp_transport", self.transport, "-i", self.rtsp_url,
+               "-rtsp_transport", self.transport, "-i", rtsp_url,
                "-map", "0:v:0", "-an", "-c:v", "copy", "-t", str(self.video_clip_s),
                "-f", "mpegts", "-y", str(path)]
         log.info("cloud_vision: capturing %.1fs video clip (stream copy): %s",

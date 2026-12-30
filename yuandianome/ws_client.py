@@ -140,7 +140,16 @@ class WebSocketClient:
             lo = bytes([0x80 | 126]) + struct.pack("!H", n)
         else:
             lo = bytes([0x80 | 127]) + struct.pack("!Q", n)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        if payload:
+            # XOR the whole payload in C instead of a per-byte Python loop:
+            # 624 KB observe videos used to spend ~2.5 s just masking here.
+            repeat = mask * (n // 4 + (1 if n % 4 else 0))
+            if len(repeat) > n:
+                repeat = repeat[:n]
+            masked = (int.from_bytes(payload, "big") ^
+                      int.from_bytes(repeat, "big")).to_bytes(n, "big")
+        else:
+            masked = b""
         frame = bytes([0x80 | opcode]) + lo + mask + masked
         with self._send_lock:
             self.sock.sendall(frame)
