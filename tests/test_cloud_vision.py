@@ -351,6 +351,32 @@ class CloudVisionPluginTests(unittest.TestCase):
         types = [op[1].get("type") for op in self.ws.sent if op[0] == "json"]
         self.assertIn("audio_end", types)
 
+    def test_answer_replay_queue_consumes_clips_in_order(self):
+        queue = self.tmp / "answer-replay.d"
+        queue.mkdir()
+        first = b"\x01\x00" * 500
+        second = b"\x02\x00" * 300
+        (queue / "01.pcm").write_bytes(first)
+        (queue / "02.pcm").write_bytes(second)
+        self.plugin.settings["answer_replay_dir"] = str(queue)
+        self.plugin.settings["answer_replay_path"] = str(self.tmp / "missing.pcm")
+        sent = []
+
+        class RecordingWs:
+            def send_binary(self, data):
+                sent.append(data)
+
+            def send_json(self, obj):
+                sent.append(obj)
+
+        ws = RecordingWs()
+        self.plugin._send_voice_answer(ws, self.work)
+        self.plugin._send_voice_answer(ws, self.work)
+        self.assertEqual([x for x in sent if isinstance(x, bytes)], [first, second])
+        self.assertEqual(list(queue.glob("*.pcm")), [])
+        self.assertEqual([x["type"] for x in sent if isinstance(x, dict)],
+                         ["audio_end", "audio_end"])
+
 
 if __name__ == "__main__":
     unittest.main()

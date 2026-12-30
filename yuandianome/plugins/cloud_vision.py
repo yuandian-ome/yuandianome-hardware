@@ -664,18 +664,12 @@ class CloudVisionPlugin(Plugin):
             return
         if self._mic_rate != 16000:
             raise CloudVisionError("microphone sample rate is %s; need 16000" % self._mic_rate)
-        replay = Path(str(self.settings.get("answer_replay_path", "") or
-                          "/yuandianome/state/answer-replay.pcm"))
-        if replay.exists():
-            raw = replay.read_bytes()
-            if raw:
-                mono = raw if len(raw) % 2 == 0 else raw[:-1]
-                duration = len(mono) / (self._mic_rate * 2.0)
-                log.warning("cloud_vision: replaying recorded answer clip %s (%d bytes, %.2fs)",
-                            replay, len(mono), duration)
-                log.info("cloud_vision: answer recorded %.2fs (replay)", duration)
-                self._send_audio_answer(ws, mono)
-                return
+        replay_pcm = self._replay_answer_pcm()
+        if replay_pcm:
+            duration = len(replay_pcm) / (self._mic_rate * 2.0)
+            log.info("cloud_vision: answer recorded %.2fs (replay)", duration)
+            self._send_audio_answer(ws, replay_pcm)
+            return
         path = work_dir / "audio.pcm"
         if not path.exists():
             raise CloudVisionError("microphone file missing: %s" % path)
@@ -735,6 +729,40 @@ class CloudVisionPlugin(Plugin):
             ws.send_json({"type": "audio_end"})
             return
         self._send_audio_answer(ws, mono)
+
+    def _replay_answer_pcm(self) -> bytes | None:
+        """Debug hook: answers from a queue file/dir instead of the microphone."""
+        queue = Path(str(self.settings.get("answer_replay_dir", "") or
+                          "/yuandianome/state/answer-replay.d"))
+        files: list[Path] = []
+        try:
+            if queue.is_dir():
+                files = sorted(p for p in queue.glob("*.pcm") if p.is_file())
+        except OSError:
+            files = []
+        if files:
+            path = files[0]
+            try:
+                raw = path.read_bytes()
+                path.unlink()
+            except OSError as exc:
+                log.warning("cloud_vision: cannot consume answer replay %s: %s", path, exc)
+                return None
+            if raw:
+                log.warning("cloud_vision: replaying recorded answer clip %s (%d bytes, %.2fs)",
+                            path, len(raw), len(raw) / (self._mic_rate * 2.0))
+                return raw if len(raw) % 2 == 0 else raw[:-1]
+        replay = Path(str(self.settings.get("answer_replay_path", "") or
+                          "/yuandianome/state/answer-replay.pcm"))
+        try:
+            raw = replay.read_bytes()
+        except OSError:
+            return None
+        if raw:
+            log.warning("cloud_vision: replaying recorded answer clip %s (%d bytes, %.2fs)",
+                        replay, len(raw), len(raw) / (self._mic_rate * 2.0))
+            return raw if len(raw) % 2 == 0 else raw[:-1]
+        return None
 
     def _send_audio_answer(self, ws, mono: bytes) -> None:
         for i in range(0, len(mono), _PCM_CHUNK):
