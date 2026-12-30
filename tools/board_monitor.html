@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>元点Ome · 板子调试监控台</title>
+<style>
+  :root {
+    --bg: #0a0f14;
+    --panel: #111922;
+    --panel2: #0d141c;
+    --line: #1e2b38;
+    --text: #dbe6f1;
+    --muted: #8aa0b4;
+    --dim: #5d7185;
+    --cloud: #38bdf8;
+    --api: #a78bfa;
+    --door: #34d399;
+    --audio: #fbbf24;
+    --record: #f472b6;
+    --error: #f87171;
+    --warn: #fb923c;
+    --ok: #4ade80;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px 18px; padding: 10px 16px; border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, #121b25, #0c1219);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .brand { font-size: 16px; font-weight: 700; letter-spacing: .3px; display: flex; align-items: center; gap: 8px; }
+  .brand small { color: var(--muted); font-weight: 400; font-size: 11px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--error); display: inline-block; box-shadow: 0 0 8px currentColor; }
+  .dot.on { background: var(--ok); }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--muted); align-items: center; }
+  .meta b { color: var(--text); font-weight: 600; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px;
+    border: 1px solid var(--line); font-size: 11px; color: var(--muted); background: #0d151e; white-space: nowrap;
+  }
+  .pill.ok { color: var(--ok); border-color: #14532d; background: #0b1f14; }
+  .pill.err { color: var(--error); border-color: #7f1d1d; background: #221010; }
+  .pill.warn { color: var(--warn); border-color: #7c2d12; background: #1f1208; }
+  .pill.info { color: var(--cloud); border-color: #164e63; background: #0a1a22; }
+
+  main {
+    display: grid;
+    grid-template-columns: 430px minmax(0, 1fr);
+    grid-template-areas:
+      "cam session"
+      "status events"
+      "logs logs";
+    gap: 12px;
+    padding: 12px;
+    max-width: 1900px;
+    margin: 0 auto;
+  }
+  .cam-card { grid-area: cam; }
+  .session-card { grid-area: session; }
+  .status-card { grid-area: status; }
+  .events-card { grid-area: events; }
+  .logs-card { grid-area: logs; }
+  @media (max-width: 1100px) {
+    main { grid-template-columns: 1fr; grid-template-areas: "cam" "session" "status" "events" "logs"; }
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    overflow: hidden; display: flex; flex-direction: column; min-width: 0;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 12px; border-bottom: 1px solid var(--line); background: #0f1720;
+  }
+  .card-head h2 { margin: 0; font-size: 13px; font-weight: 600; color: #cfe0f0; }
+  .hint { color: var(--dim); font-size: 11px; }
+  .card-body { padding: 12px; }
+  .cam-wrap { position: relative; background: #000; aspect-ratio: 4 / 3; width: 100%; overflow: hidden; }
+  .cam-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .cam-empty { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; text-align: center; padding: 12px; }
+  .cam-bar { display: flex; gap: 12px; padding: 10px 12px; border-top: 1px solid var(--line); align-items: center; }
+  .dist-box { font-family: var(--mono); font-size: 26px; font-weight: 700; min-width: 98px; color: #e2f1ff; }
+  .dist-box small { font-size: 12px; color: var(--muted); margin-left: 2px; font-weight: 400; }
+  .dist-info { flex: 1; min-width: 0; }
+  .dist-info .line { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 5px; color: var(--muted); font-size: 11px; }
+  .dist-info b { color: var(--text); font-family: var(--mono); }
+  .bar { position: relative; height: 8px; background: #1a2633; border-radius: 4px; overflow: hidden; margin: 4px 0 3px; }
+  .bar .zone-close { position: absolute; left: 0; top: 0; bottom: 0; background: #14532d; }
+  .bar .zone-open { position: absolute; top: 0; bottom: 0; right: 0; background: #0c4a6e; }
+  .bar .mark { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #fff; box-shadow: 0 0 4px #fff; }
+  .sensors { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sim-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 8px 12px; border-top: 1px solid var(--line); background: #0c141d;
+  }
+  .sim-bar .btn { padding: 3px 9px; font-size: 11px; }
+
+  select {
+    background: #0d151e; color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 8px; font-size: 12px; font-family: var(--mono); max-width: 320px;
+  }
+  .session-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .session-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+  .session-id { font-family: var(--mono); font-weight: 700; font-size: 14px; }
+  .kv { color: var(--muted); font-size: 11px; font-family: var(--mono); word-break: break-all; }
+  .kv b { color: var(--text); font-weight: 600; }
+  .phases { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .phase-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 6px;
+    border: 1px solid var(--line); background: #0c141d; font-size: 11px; color: var(--muted);
+  }
+  .phase-chip .t { color: var(--dim); font-family: var(--mono); font-size: 10px; }
+  .phase-chip.cloud { border-color: #164e63; color: var(--cloud); }
+  .phase-chip.audio { border-color: #78350f; color: var(--audio); }
+  .phase-chip.error { border-color: #7f1d1d; color: var(--error); background: #1b0d0d; }
+  .phase-chip.warn { border-color: #7c2d12; color: var(--warn); }
+  .phase-arrow { color: var(--dim); font-size: 10px; }
+
+  .box { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--panel2); }
+  .box-title { font-size: 11px; color: var(--dim); margin-bottom: 4px; letter-spacing: .3px; text-transform: uppercase; }
+  .question { font-size: 14px; color: #fde68a; line-height: 1.5; }
+  .cand-name { font-size: 15px; font-weight: 700; color: #e2f1ff; }
+  .cand-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .err-box { border-color: #7f1d1d; background: #1c0f0f; color: #fecaca; }
+  .warn-box { border-color: #7c2d12; background: #1d1208; color: #fed7aa; }
+  pre {
+    margin: 6px 0 0; padding: 8px; background: #080d12; border: 1px solid #17220d;
+    border: 1px solid #16222e; border-radius: 6px; font-family: var(--mono); font-size: 11px;
+    color: #b7c9da; overflow: auto; max-height: 220px; white-space: pre-wrap; word-break: break-all;
+  }
+  details summary { cursor: pointer; color: var(--muted); font-size: 11px; margin-top: 6px; user-select: none; }
+  details summary:hover { color: var(--text); }
+  .frames { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+  .frames a { display: block; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #000; aspect-ratio: 4 / 3; }
+  .frames img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .muted { color: var(--dim); font-size: 12px; }
+  .media-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .media-row audio { height: 32px; max-width: 100%; }
+  .media-row video { width: 100%; max-height: 260px; background: #000; border-radius: 6px; }
+  .btn {
+    background: #132030; color: #cfe8ff; border: 1px solid #1d3a52; border-radius: 6px;
+    padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  .btn:hover { background: #1a2c40; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  a { color: var(--cloud); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .status-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; }
+  @media (max-width: 700px) { .status-grid { grid-template-columns: 1fr; } }
+  .status-box { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--panel2); min-width: 0; }
+  .status-box h3 { margin: 0 0 4px; font-size: 12px; color: #cfe0f0; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .status-box .kv { font-size: 11px; }
+
+  .filters { display: flex; gap: 4px; flex-wrap: wrap; }
+  .filters button {
+    background: #0d151e; color: var(--muted); border: 1px solid var(--line); border-radius: 999px;
+    padding: 2px 9px; font-size: 11px; cursor: pointer;
+  }
+  .filters button.active { color: #e2f1ff; border-color: #2563eb; background: #12243d; }
+  .events { overflow: auto; padding: 6px 10px 10px; max-height: 520px; min-height: 200px; }
+  .ev { display: flex; gap: 10px; padding: 6px 0; border-bottom: 1px dashed #182431; }
+  .ev:last-child { border-bottom: 0; }
+  .ev-time { font-family: var(--mono); font-size: 11px; color: var(--dim); flex: 0 0 58px; padding-top: 2px; }
+  .ev-body { flex: 1; min-width: 0; }
+  .ev-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .ev-head b { font-weight: 600; font-size: 12px; }
+  .ev-detail { color: var(--muted); font-size: 12px; margin-top: 2px; word-break: break-word; white-space: pre-wrap; }
+  .tag {
+    display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 10px; line-height: 17px;
+    border: 1px solid var(--line); color: var(--muted); background: #0c141d; flex: 0 0 auto;
+  }
+  .tag-cloud { color: var(--cloud); border-color: #164e63; }
+  .tag-api { color: var(--api); border-color: #4c1d95; }
+  .tag-door { color: var(--door); border-color: #065f46; }
+  .tag-audio { color: var(--audio); border-color: #78350f; }
+  .tag-record { color: var(--record); border-color: #831843; }
+  .tag-error { color: var(--error); border-color: #7f1d1d; }
+  .tag-warn { color: var(--warn); border-color: #7c2d12; }
+  .ev-error b, .ev-error .ev-detail { color: #fecaca; }
+  .ev-warn b, .ev-warn .ev-detail { color: #fed7aa; }
+
+  .logs-card pre#logs {
+    margin: 0; border: 0; border-radius: 0; max-height: 280px; min-height: 120px;
+    padding: 10px 12px; background: #070c11; color: #a9bbcd; font-size: 11px; line-height: 1.45;
+  }
+  .log-line { display: block; white-space: pre-wrap; word-break: break-all; }
+  .log-line .lt { color: var(--dim); }
+  .log-line .ll { color: var(--muted); }
+  .log-line.warn { color: #fdba74; }
+  .log-line.error { color: #fca5a5; }
+  .log-line.dim { color: #6f8598; }
+  .logs-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); cursor: pointer; user-select: none; }
+  .logs-toggle input { margin: 0; accent-color: #38bdf8; }
+  .banner {
+    display: none; margin: 8px 12px 0; padding: 7px 10px; border: 1px solid #7f1d1d;
+    border-radius: 6px; background: #220f0f; color: #fecaca; font-size: 12px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot" id="connDot"></span>
+    <span>元点Ome · 板子调试监控台</span>
+    <small>ADB 状态 / 云视觉 / 接口 / 抽帧</small>
+  </div>
+  <div class="meta" id="deviceMeta"><span class="muted">连接中…</span></div>
+</header>
+<div class="banner" id="offlineBanner"></div>
+
+<main>
+  <section class="card cam-card">
+    <div class="card-head">
+      <h2>实时摄像头</h2>
+      <span class="hint" id="camHint">子码流 704×576 · MJPEG</span>
+    </div>
+    <div class="cam-wrap">
+      <img id="camStream" src="/stream" alt="camera">
+      <div class="cam-empty" id="camEmpty">等待摄像头画面…</div>
+    </div>
+    <div class="cam-bar">
+      <div class="dist-box"><span id="distVal">--</span><small>mm</small></div>
+      <div class="dist-info">
+        <div class="line">
+          <span class="pill" id="doorPill">--</span>
+          <span class="pill" id="phasePill">--</span>
+          <span>基线 <b id="baseline">--</b></span>
+          <span>开门 &gt; <b id="openTh">--</b></span>
+          <span>关门 ≤ <b id="closeTh">--</b></span>
+        </div>
+        <div class="bar" id="distBar">
+          <div class="zone-close" id="zoneClose"></div>
+          <div class="zone-open" id="zoneOpen"></div>
+          <div class="mark" id="distMark" style="left:0"></div>
+        </div>
+        <div class="sensors" id="sensors"></div>
+      </div>
+    </div>
+    <div class="sim-bar">
+      <span class="pill" id="simPill">真实传感器</span>
+      <span class="hint" style="flex:1">测距模拟（调试）</span>
+      <button class="btn" onclick="simDoor(300)">模拟开门</button>
+      <button class="btn" onclick="simDoor(27)">模拟关门</button>
+      <button class="btn" onclick="simClear()">清除模拟</button>
+      <select id="actionHintSel" title="后端方向判断失败时的兜底提示" onchange="setActionHint(this.value)">
+        <option value="">动作方向：自动</option>
+        <option value="put_in">动作方向：放入 put_in</option>
+        <option value="take_out">动作方向：取出 take_out</option>
+      </select>
+    </div>
+  </section>
+
+  <section class="card session-card">
+    <div class="card-head">
+      <h2>云视觉会话</h2>
+      <select id="sessionSelect"><option value="">跟随最新会话</option></select>
+    </div>
+    <div class="session-body" id="sessionBody"><span class="muted">等待数据…</span></div>
+  </section>
+
+  <section class="card status-card">
+    <div class="card-head">
+      <h2>端状态</h2>
+      <span class="hint">heartbeat / upload / live / settings</span>
+    </div>
+    <div class="status-grid" id="statusGrid"></div>
+  </section>
+
+  <section class="card events-card">
+    <div class="card-head">
+      <h2>接口 / 消息时间线</h2>
+      <div class="filters" id="filters">
+        <button data-f="all" class="active">全部</button>
+        <button data-f="cloud">云视觉</button>
+        <button data-f="api">接口</button>
+        <button data-f="door">门</button>
+        <button data-f="audio">音频</button>
+        <button data-f="record">录像</button>
+        <button data-f="error">异常</button>
+      </div>
+    </div>
+    <div class="events" id="events"><span class="muted">等待事件…</span></div>
+  </section>
+
+  <section class="card logs-card">
+    <div class="card-head">
+      <h2>板子日志</h2>
+      <span style="display:flex;align-items:center;gap:10px">
+        <label class="logs-toggle"><input type="checkbox" id="hideTelemetry" checked>隐藏 telemetry</label>
+        <span class="hint">/yuandianome/logs/service.log · 实时 tail</span>
+      </span>
+    </div>
+    <pre id="logs"></pre>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const PHASE_LABEL = {
+  starting: "创建会话", connecting: "连接 WS", ready: "WS 就绪", capturing: "采集 2s 视频",
+  observing: "发送 observe", question: "收到提问", recording_answer: "录制回答",
+  answering: "识别回答", answer_done: "answer_done", recognized: "识别完成",
+  outcome_done: "等待关门", ending: "发送 end", ended: "会话结束", failed: "失败",
+  cancelled: "已取消", aborted: "已中止", consent_disabled: "未授权跳过", idle: "空闲"
+};
+const PHASE_TAG = {
+  failed: "error", cancelled: "warn", aborted: "warn", consent_disabled: "warn",
+  recording_answer: "audio"
+};
+const TAG_LABEL = { cloud: "云视觉", api: "接口", door: "门", audio: "音频", record: "录像", error: "异常", warn: "警告" };
+const TAG_MATCH = {
+  all: () => true,
+  cloud: (e) => e.tag === "cloud",
+  api: (e) => e.tag === "api",
+  door: (e) => e.tag === "door",
+  audio: (e) => e.tag === "audio",
+  record: (e) => e.tag === "record",
+  error: (e) => e.tag === "error" || e.tag === "warn"
+};
+
+let state = null;
+let selectedSid = "";
+let filter = "all";
+let logsPinned = true;
+let lastSessionSig = "";
+let lastEventsSig = "";
+let lastLogsSig = "";
+let lastStatusSig = "";
+let lastSelectSig = "";
+let pullBusy = false;
+
+function esc(v) {
+  return String(v === null || v === undefined ? "" : v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function jsonBlock(obj) {
+  if (obj === undefined || obj === null) return "";
+  return "<details><summary>查看原始数据</summary><pre>" + esc(JSON.stringify(obj, null, 2)) + "</pre></details>";
+}
+function pill(text, cls) {
+  return '<span class="pill ' + (cls || "") + '">' + esc(text) + "</span>";
+}
+
+function renderHeader() {
+  const dot = $("connDot");
+  const banner = $("offlineBanner");
+  dot.className = "dot" + (state.connected ? " on" : "");
+  if (!state.connected) {
+    banner.style.display = "block";
+    banner.textContent = "ADB 读取失败：" + (state.last_poll_error || "板子未连接");
+  } else {
+    banner.style.display = "none";
+  }
+  const info = state.info || {};
+  const st = (state.states || {});
+  const hb = st["heartbeat-status"] || {};
+  const cv = st["cloud-vision-status"] || {};
+  const status = st["status"] || {};
+  const dns = (info.dns || "").split("|").map(x => x.replace(/^\s*nameserver\s+/, "").trim())
+    .filter(Boolean).join(" · ");
+  let html = "";
+  html += state.connected ? pill("ADB 在线", "ok") : pill("ADB 断开", "err");
+  html += hb.last_result === "ok" ? pill("心跳 ok", "ok") : pill("心跳 " + (hb.last_result || "?"), "err");
+  const activeSid = status.session && status.session.id;
+  if (activeSid && cv.session_id !== activeSid) {
+    html += pill("云视觉未接入本次会话", "err");
+  } else if (cv.phase) {
+    html += pill("云视觉 " + (PHASE_LABEL[cv.phase] || cv.phase), cv.phase === "failed" ? "err" : "info");
+  }
+  if (status.state) html += pill("门 " + (status.state === "open" ? "开" : "关"), status.state === "open" ? "info" : "");
+  html += '<span>SN <b>' + esc(hb.device_sn || "-") + "</b></span>";
+  html += '<span>IP <b>' + esc(info.wifi_ip || "-") + "</b></span>";
+  html += '<span>PID <b>' + esc(info.pid || "-") + "</b></span>";
+  html += '<span>板子时间 <b>' + esc(info.board_date || "-") + "</b></span>";
+  if (dns) html += '<span>DNS <b>' + esc(dns) + "</b></span>";
+  $("deviceMeta").innerHTML = html;
+}
+
+function renderCamera() {
+  const st = state.states || {};
+  const status = st["status"] || {};
+  const cv = st["cloud-vision-status"] || {};
+  const dist = status.distance_mm;
+  $("distVal").textContent = (dist === null || dist === undefined) ? "--" : Number(dist).toFixed(1);
+  const base = Number(status.baseline_mm);
+  const openTh = Number(status.open_threshold_mm);
+  const closeTh = Number(status.close_threshold_mm);
+  $("baseline").textContent = isNaN(base) ? "--" : base + "mm";
+  $("openTh").textContent = isNaN(openTh) ? "--" : openTh + "mm";
+  $("closeTh").textContent = isNaN(closeTh) ? "--" : closeTh + "mm";
+  const doorPill = $("doorPill");
+  doorPill.textContent = status.state === "open" ? "门已开 · 录制中" : "门已关";
+  doorPill.className = "pill " + (status.state === "open" ? "warn" : "");
+  const phasePill = $("phasePill");
+  phasePill.textContent = "phase: " + (cv.phase || "idle");
+  phasePill.className = "pill " + (cv.phase === "failed" ? "err" : "info");
+  // distance bar
+  const maxScale = Math.max((isNaN(openTh) ? 150 : openTh) + 80, (isNaN(closeTh) ? 60 : closeTh) + 20, (Number(dist) || 0) + 10, 1);
+  const pct = (v) => Math.max(0, Math.min(100, (Number(v) / maxScale) * 100));
+  if (!isNaN(closeTh)) $("zoneClose").style.width = pct(closeTh) + "%";
+  if (!isNaN(openTh)) { $("zoneOpen").style.left = pct(openTh) + "%"; $("zoneOpen").style.width = (100 - pct(openTh)) + "%"; }
+  if (dist !== null && dist !== undefined && !isNaN(Number(dist))) $("distMark").style.left = pct(dist) + "%";
+  const sensors = status.distance_sensors || [];
+  $("sensors").textContent = sensors.map(s => (s.name || "?") + ": " + (s.valid ? s.distance_mm + "mm" : "无效")
+    + (s.baseline_mm !== undefined ? " (基线 " + s.baseline_mm + "mm)" : "")).join("  ·  ");
+  const sim = st["sim-distance"];
+  const simPill = $("simPill");
+  if (sim && sim.distance_mm !== undefined && sim.distance_mm !== null) {
+    simPill.textContent = "模拟测距中 · " + sim.distance_mm + "mm";
+    simPill.className = "pill warn";
+  } else {
+    simPill.textContent = "真实传感器";
+    simPill.className = "pill";
+  }
+  const action = st["sim-action"];
+  const hint = (action && action.action_hint) || "";
+  const hintSel = $("actionHintSel");
+  if (hintSel.value !== hint) hintSel.value = hint;
+  hintSel.style.borderColor = hint ? "#78350f" : "#1e2b38";
+  // camera state overlay
+  const empty = $("camEmpty");
+  if (state.preview_error) {
+    empty.style.display = "flex";
+    empty.textContent = state.preview_error;
+  } else if (!state.preview_clients) {
+    empty.style.display = "flex";
+    empty.textContent = "等待摄像头画面…";
+  } else {
+    empty.style.display = "none";
+  }
+}
+
+function currentSession() {
+  const sessions = state.sessions || [];
+  if (selectedSid) {
+    const found = sessions.find(s => s.id === selectedSid);
+    if (found) return found;
+  }
+  return sessions[0] || null;
+}
+
+function renderSessionSelector() {
+  const sessions = state.sessions || [];
+  const sig = sessions.map(s => s.id + ":" + s.state).join(",");
+  if (sig !== lastSelectSig) {
+    lastSelectSig = sig;
+    const sel = $("sessionSelect");
+    const prev = sel.value;
+    let html = '<option value="">跟随最新会话</option>';
+    for (const s of sessions) {
+      html += '<option value="' + esc(s.id) + '">' + esc(s.id) + " · " + (s.state === "open" ? "进行中" : "已结束") + "</option>";
+    }
+    sel.innerHTML = html;
+    sel.value = selectedSid;
+    if (sel.value !== selectedSid) { selectedSid = ""; sel.value = ""; }
+  }
+}
+
+function renderSession(force) {
+  const s = currentSession();
+  if (!s) {
+    if (force || lastSessionSig !== "none") {
+      lastSessionSig = "none";
+      $("sessionBody").innerHTML = '<span class="muted">还没有会话。拉远传感器触发一次开门后，这里会实时显示。</span>';
+    }
+    return;
+  }
+  const sig = JSON.stringify([
+    s.id, s.state, s.started, s.ended, s.session_no, s.phases, s.question, s.candidate,
+    s.ended_payload, s.error, s.frames, s.observe_url, s.observe_size, s.audio_url,
+    s.record_path, s.record_url, s.record_size, s.ignored_by_cloud
+  ]);
+  if (!force && sig === lastSessionSig) return;
+  lastSessionSig = sig;
+  const phases = s.phases || [];
+  let html = "";
+  html += '<div class="session-top">';
+  html += '<span class="session-id">' + esc(s.id) + "</span>";
+  html += pill(s.state === "open" ? "进行中" : "已结束", s.state === "open" ? "warn" : "ok");
+  if (s.session_no) html += pill("sessionNo " + s.session_no, "info");
+  if (s.started) html += '<span class="kv">开始 <b>' + esc(s.started) + "</b></span>";
+  if (s.ended) html += '<span class="kv">结束 <b>' + esc(s.ended) + "</b></span>";
+  if (s.ignored_by_cloud) html += pill("cloud_vision 未接入此会话", "err");
+  html += "</div>";
+  if (s.work_dir) html += '<div class="kv">work_dir <b>' + esc(s.work_dir) + "</b></div>";
+
+  if (phases.length) {
+    html += '<div class="phases">';
+    phases.forEach((p, i) => {
+      const tag = PHASE_TAG[p.phase] || (p.phase === "cloud" ? "cloud" : "");
+      const cls = tag === "error" ? "error" : (tag === "warn" ? "warn" : (tag === "audio" ? "audio" : "cloud"));
+      html += '<span class="phase-chip ' + cls + '"><span>' + esc(PHASE_LABEL[p.phase] || p.phase) + '</span><span class="t">' + esc(p.time || "") + "</span></span>";
+      if (i < phases.length - 1) html += '<span class="phase-arrow">→</span>';
+    });
+    html += "</div>";
+  }
+
+  if (s.ignored_by_cloud) {
+    html += '<div class="box err-box"><div class="box-title">会话未被云端处理</div>开门时上一轮 cloud_vision worker 还没结束，本次会话被忽略了；等状态结束后关门再重开。</div>';
+  }
+  if (s.error) {
+    html += '<div class="box err-box"><div class="box-title">错误</div>' + esc(s.error) + "</div>";
+  }
+  if (s.question) {
+    html += '<div class="box"><div class="box-title">后端提问（WS ← question）</div><div class="question">' + esc(s.question) + "</div></div>";
+  } else if (!s.ignored_by_cloud && (s.state === "closed" || s.candidate)) {
+    html += '<div class="box"><div class="box-title">后端提问</div><span class="muted">本轮没有追问（Qwen 直接 committed，或未走到 question 阶段）。</span></div>';
+  }
+  if (s.candidate) {
+    const c = s.candidate;
+    html += '<div class="box"><div class="box-title">识别结果（WS ← candidate）</div>';
+    html += '<div class="cand-name">' + esc(c.name || "（待确认物品）") + (c.count !== undefined ? " × " + esc(c.count) + " " + esc(c.unit || "") : "") + "</div>";
+    html += '<div class="cand-meta">' + esc(c.status || "") + " · 动作 " + esc(c.action || "-") + " · 置信度 " + esc(c.confidence === undefined ? "-" : c.confidence) + (c.nameSource ? " · 来源 " + esc(c.nameSource) : "") + "</div>";
+    if (c.appearance) html += '<div class="cand-meta">外观：' + esc(c.appearance) + "</div>";
+    html += jsonBlock(c) + "</div>";
+  }
+  if (s.ended_payload) {
+    const e = s.ended_payload;
+    const written = e.written || [];
+    html += '<div class="box"><div class="box-title">会话收尾（WS ← ended）</div>';
+    html += '<div class="kv">status <b>' + esc(e.status || "-") + "</b> · reason <b>" + esc(e.reason || "-") + "</b> · 写入 <b>" + written.length + "</b> 条</div>";
+    if (written.length) {
+      html += '<div class="cand-meta">' + written.map(w => esc(w.name || "待确认") + " (" + esc(w.status || "") + ", obs=" + esc(w.observationId) + ", belief=" + esc(w.beliefId) + ")").join("；") + "</div>";
+    }
+    html += jsonBlock(e) + "</div>";
+  }
+
+  // media: frames, audio, video record
+  html += '<div class="box"><div class="box-title">服务器收到的视频（observe）抽帧</div>';
+  if (s.frames && s.frames.length) {
+    html += '<div class="frames">' + s.frames.map(u => '<a href="' + esc(u) + '" target="_blank" rel="noopener"><img src="' + esc(u) + '" alt="frame"></a>').join("") + "</div>";
+    if (s.observe_url) {
+      html += '<div class="kv" style="margin-top:6px">片段 <a href="' + esc(s.observe_url) + '" target="_blank">observe.ts</a>' + (s.observe_size ? " · " + (s.observe_size / 1e6).toFixed(2) + " MB" : "") + "</div>";
+    }
+  } else {
+    html += '<span class="muted">暂无抽帧（监控台启动前的旧会话不会回填；新的会话在 observe 时自动抓取）。</span>';
+  }
+  html += "</div>";
+
+  html += '<div class="box"><div class="box-title">现场录音 & 最终录像</div><div class="media-row">';
+  if (s.audio_url) {
+    html += '<audio controls preload="none" src="' + esc(s.audio_url) + '"></audio>';
+  } else {
+    html += '<span class="muted">暂无现场录音（会话结束后自动抓取）。</span>';
+  }
+  if (s.record_path) {
+    html += '<span class="kv">MP4 <b>' + esc(s.record_path) + "</b>" + (s.record_size ? " · " + (s.record_size / 1e6).toFixed(2) + " MB" : "") + "</span>";
+    if (s.record_url) {
+      html += '<a class="btn" href="' + esc(s.record_url) + '" target="_blank">打开最终录像</a>';
+    } else {
+      html += '<button class="btn" id="pullRecordBtn" ' + (pullBusy ? "disabled" : "") + ' onclick="pullRecord(\'' + esc(s.id) + '\',\'' + esc(s.record_path) + '\')">' + (pullBusy ? "拉取中…" : "拉取最终录像") + "</button>";
+    }
+  } else {
+    html += '<span class="muted">最终 MP4 尚未保存</span>';
+  }
+  html += "</div>";
+  if (s.record_url) {
+    html += '<div style="margin-top:8px"><video controls preload="metadata" src="' + esc(s.record_url) + '"></video></div>';
+  }
+  html += "</div>";
+  $("sessionBody").innerHTML = html;
+}
+
+async function pullRecord(sid, path) {
+  if (pullBusy) return;
+  pullBusy = true;
+  lastSessionSig = "__force__";
+  renderSession(true);
+  try {
+    const r = await fetch("/api/pull_record", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: sid, path: path })
+    });
+    const j = await r.json();
+    if (!j.ok) alert("拉取失败：" + (j.error || "unknown"));
+  } catch (e) {
+    alert("拉取失败：" + e);
+  }
+  pullBusy = false;
+  lastSessionSig = "__force__";
+  await tick();
+}
+
+async function simDoor(mm) {
+  try {
+    const r = await fetch("/api/sim_distance", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ distance_mm: mm })
+    });
+    const j = await r.json();
+    if (!j.ok) alert("模拟失败：" + (j.error || "unknown"));
+  } catch (e) {
+    alert("模拟失败：" + e);
+  }
+  setTimeout(tick, 500);
+  setTimeout(tick, 1300);
+}
+
+async function simClear() {
+  if (!confirm("清除测距模拟，恢复真实传感器？")) return;
+  try {
+    const r = await fetch("/api/sim_distance", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear: true })
+    });
+    const j = await r.json();
+    if (!j.ok) alert("清除失败：" + (j.error || "unknown"));
+  } catch (e) {
+    alert("清除失败：" + e);
+  }
+  setTimeout(tick, 500);
+}
+
+async function setActionHint(value) {
+  try {
+    const r = await fetch("/api/action_hint", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action_hint: value || "" })
+    });
+    const j = await r.json();
+    if (!j.ok) alert("设置动作方向失败：" + (j.error || "unknown"));
+  } catch (e) {
+    alert("设置动作方向失败：" + e);
+  }
+  setTimeout(tick, 400);
+}
+
+function renderStatus() {
+  const st = state.states || {};
+  const sig = JSON.stringify(st);
+  if (sig === lastStatusSig) return;
+  lastStatusSig = sig;
+  const hb = st["heartbeat-status"] || null;
+  const up = st["upload-status"] || null;
+  const lp = st["live-push-status"] || null;
+  const set = st["device-settings"] || null;
+  const cv = st["cloud-vision-status"] || null;
+  const boxes = [];
+  if (hb) {
+    let hbTime = "";
+    const logs = state.logs || [];
+    for (let i = logs.length - 1; i >= 0; i--) {
+      if ((logs[i].msg || "").includes("heartbeat ok")) { hbTime = logs[i].time; break; }
+    }
+    boxes.push('<div class="status-box"><h3>心跳 heartbeat_http '
+      + (hb.last_result === "ok" ? pill("ok", "ok") : pill(hb.last_result || "?", "err")) + "</h3>"
+      + '<div class="kv">url <b>' + esc(hb.url || "-") + "</b></div>"
+      + '<div class="kv">最近成功 <b>' + esc(hbTime || "-") + "</b> · 失败次数 <b>" + esc(hb.consecutive_failures) + "</b> · bound <b>" + esc(hb.was_bound) + "</b></div>"
+      + (hb.last_error ? '<div class="kv" style="color:var(--error)">' + esc(hb.last_error) + "</div>" : "")
+      + jsonBlock(hb) + "</div>");
+  }
+  if (up) {
+    boxes.push('<div class="status-box"><h3>录像上传 upload_http '
+      + pill(up.last_result || "?", up.last_result === "ok" ? "ok" : "warn") + "</h3>"
+      + '<div class="kv">session <b>' + esc(up.last_session_id || "-") + "</b> · HTTP <b>" + esc(up.last_status || "-") + "</b></div>"
+      + '<div class="kv">' + (up.last_bytes ? (up.last_bytes / 1e6).toFixed(2) + " MB · " : "") + (up.last_elapsed_s ? up.last_elapsed_s + "s · " : "") + "pending " + esc(up.pending) + "</div>"
+      + (up.last_error ? '<div class="kv" style="color:var(--error)">' + esc(up.last_error) + "</div>" : "")
+      + jsonBlock(up) + "</div>");
+  }
+  if (lp) {
+    boxes.push('<div class="status-box"><h3>实时推流 live_push_http '
+      + pill(lp.last_result || "?", lp.last_result === "streaming" ? "info" : (lp.last_result === "ok" ? "ok" : "warn")) + "</h3>"
+      + '<div class="kv">session <b>' + esc(lp.active_session_id || lp.last_session_id || "-") + "</b></div>"
+      + (lp.last_bytes ? '<div class="kv">' + (lp.last_bytes / 1e6).toFixed(2) + " MB · HTTP " + esc(lp.last_http_status || "-") + "</div>" : "")
+      + (lp.last_cloud_path ? '<div class="kv">' + esc(lp.last_cloud_path) + "</div>" : "")
+      + (lp.last_error ? '<div class="kv" style="color:var(--error)">' + esc(lp.last_error) + "</div>" : "")
+      + jsonBlock(lp) + "</div>");
+  }
+  if (set) {
+    boxes.push('<div class="status-box"><h3>设备设置 device-settings</h3>'
+      + '<div class="kv">语音上云 <b>' + esc(set.voiceConsent) + "</b> · 图片识别 <b>" + esc(set.imageConsent) + "</b></div>"
+      + '<div class="kv">夜间静音 <b>' + esc(set.nightMute) + "</b> · 播报 <b>" + esc(set.broadcast) + "</b></div>"
+      + '<div class="kv">关门提醒 <b>' + esc(set.alertDoor) + "</b> · 室友确认 <b>" + esc(set.roommateAck) + "</b></div>"
+      + jsonBlock(set) + "</div>");
+  }
+  if (cv) {
+    boxes.push('<div class="status-box"><h3>云视觉状态 cloud-vision-status ' + pill(cv.phase || "idle", cv.phase === "failed" ? "err" : "info") + "</h3>"
+      + '<div class="kv">session <b>' + esc(cv.session_id || "-") + "</b></div>"
+      + '<div class="kv">sessionNo <b>' + esc(cv.session_no || "-") + "</b></div>"
+      + (cv.last_error ? '<div class="kv" style="color:var(--error)">' + esc(cv.last_error) + "</div>" : "")
+      + jsonBlock(cv) + "</div>");
+  }
+  $("statusGrid").innerHTML = boxes.join("") || '<span class="muted">等待状态…</span>';
+}
+
+function renderEvents(force) {
+  const evs = (state.events || []).filter(e => (TAG_MATCH[filter] || TAG_MATCH.all)(e));
+  const sig = filter + ":" + evs.length + ":" + (evs[0] ? evs[0].id : 0) + ":" + state.events.length;
+  if (!force && sig === lastEventsSig) return;
+  lastEventsSig = sig;
+  if (!evs.length) {
+    $("events").innerHTML = '<span class="muted">暂无事件</span>';
+    return;
+  }
+  const html = evs.slice(0, 160).map(e => {
+    let data = "";
+    if (e.data !== undefined && e.data !== null) data = jsonBlock(e.data);
+    return '<div class="ev ev-' + esc(e.tag) + '">'
+      + '<div class="ev-time">' + esc(e.time) + "</div>"
+      + '<div class="ev-body"><div class="ev-head"><span class="tag tag-' + esc(e.tag) + '">' + esc(TAG_LABEL[e.tag] || e.tag) + "</span><b>" + esc(e.title) + "</b></div>"
+      + (e.detail ? '<div class="ev-detail">' + esc(e.detail) + "</div>" : "")
+      + data + "</div></div>";
+  }).join("");
+  $("events").innerHTML = html;
+}
+
+function renderLogs() {
+  const logs = state.logs || [];
+  const hideTelemetry = $("hideTelemetry").checked;
+  const visible = logs.filter(l => !(hideTelemetry && l.logger === "yuandianome" && (l.msg || "").startsWith("telemetry")));
+  const sig = (hideTelemetry ? "1" : "0") + ":" + logs.length + ":" + (logs.length ? logs[logs.length - 1].time + logs[logs.length - 1].msg : "");
+  if (sig === lastLogsSig) return;
+  lastLogsSig = sig;
+  const el = $("logs");
+  if (!el.dataset.init) {
+    el.dataset.init = "1";
+    el.addEventListener("scroll", () => {
+      logsPinned = (el.scrollHeight - el.scrollTop - el.clientHeight) < 24;
+    });
+  }
+  const html = visible.slice(-220).map(l => {
+    const cls = l.level === "ERROR" ? "error" : (l.level === "WARNING" ? "warn" : "");
+    return '<span class="log-line ' + cls + '"><span class="lt">' + esc(l.time) + '</span> <span class="ll">' + esc(l.level) + " " + esc(l.logger) + "</span>: " + esc(l.msg) + "</span>";
+  }).join("");
+  el.innerHTML = html;
+  if (logsPinned) el.scrollTop = el.scrollHeight;
+}
+
+function selectSession() {
+  selectedSid = $("sessionSelect").value;
+  lastSessionSig = "__force__";
+  renderSession(true);
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    state = await r.json();
+  } catch (e) {
+    $("connDot").className = "dot";
+    const banner = $("offlineBanner");
+    banner.style.display = "block";
+    banner.textContent = "监控服务不可达：" + e;
+    return;
+  }
+  renderHeader();
+  renderCamera();
+  renderSessionSelector();
+  renderSession(false);
+  renderStatus();
+  renderEvents(false);
+  renderLogs();
+}
+
+document.querySelectorAll("#filters button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#filters button").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    filter = btn.dataset.f;
+    lastEventsSig = "";
+    renderEvents(true);
+  });
+});
+$("sessionSelect").addEventListener("change", selectSession);
+$("hideTelemetry").addEventListener("change", () => { lastLogsSig = ""; renderLogs(); });
+$("camStream").addEventListener("error", () => {
+  $("camEmpty").style.display = "flex";
+  $("camEmpty").textContent = "摄像头流断开，等待重连…";
+});
+$("camStream").addEventListener("load", () => {
+  if (!state || !state.preview_error) $("camEmpty").style.display = "none";
+});
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

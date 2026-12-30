@@ -1,4 +1,7 @@
 import unittest
+import json
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 from yuandianome.door import DoorState, DoorStateMachine
@@ -167,6 +170,32 @@ class DualDistanceTests(unittest.TestCase):
         self.assertEqual(events, ["closed"])
         self.assertEqual(detector.state, DoorState.CLOSED)
         plugin.shutdown()
+
+    def test_sim_distance_file_overrides_sensors_and_calibrates_baseline(self):
+        with tempfile.TemporaryDirectory() as d:
+            sim = Path(d) / "sim-distance.json"
+            sim.write_text(json.dumps({"distance_mm": 27}), encoding="utf-8")
+            plugin = VL53L1XPlugin({
+                "sim_distance_path": str(sim),
+                "devices": [
+                    {"name": "left", "bus_path": "/dev/i2c-2", "address": 41},
+                    {"name": "right", "bus_path": "/dev/i2c-1", "address": 41},
+                ],
+            })
+            for _ in range(20):
+                reading = plugin.read()
+            self.assertEqual(reading.distance_mm, 27.0)
+            self.assertEqual([s.distance_mm for s in reading.sensors], [27.0, 27.0])
+            plugin.finalize_baseline(reading.distance_mm)
+            self.assertEqual(plugin._baselines, (27.0, 27.0))
+            sim.write_text(json.dumps({"distance_mm": 300}), encoding="utf-8")
+            self.assertEqual(plugin.read().distance_mm, 300.0)
+            sim.write_text("not json", encoding="utf-8")
+            FakeSource.values.update({"/dev/i2c-2": (True, 27), "/dev/i2c-1": (True, 27)})
+            self.assertEqual(plugin.read().distance_mm, 27.0)
+            sim.unlink()
+            self.assertEqual(plugin.read().distance_mm, 27.0)
+            plugin.shutdown()
 
 
 if __name__ == "__main__":
