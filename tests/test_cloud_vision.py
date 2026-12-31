@@ -1,5 +1,6 @@
 import json
 import io
+import base64
 import shutil
 import tempfile
 import threading
@@ -307,6 +308,28 @@ class CloudVisionPluginTests(unittest.TestCase):
                                    {"session_id": "s-video", "reason": "distance_returned"}))
         self.wait_phase("ended")
         self.assertEqual(self.plugin._last_ended["status"], "DONE")
+
+    def test_video_clip_prefers_pre_roll_ring_buffer(self):
+        class FakeRecorder:
+            segment_s = 0.4
+
+            def __init__(self):
+                self.calls = []
+
+            def last_complete_segment_name(self):
+                return "seg-000010.ts"
+
+            def snapshot_clip_after(self, after, segments):
+                self.calls.append((after, segments))
+                return b"RINGCLIP", "seg-000018.ts"
+
+        rec = FakeRecorder()
+        self.plugin._camera_recorder = rec
+        self.plugin.video_clip_s = 3.0
+        raw = self.plugin._capture_video(self.work)
+        self.assertEqual(base64.b64decode(raw), b"RINGCLIP")
+        self.assertEqual(rec.calls[0], ("seg-000010.ts", 8))
+        self.assertEqual(self.plugin._ring_cursor, "seg-000018.ts")
 
     def test_observe_retry_recaptures_while_door_open(self):
         self.plugin.observe_mode = "video"

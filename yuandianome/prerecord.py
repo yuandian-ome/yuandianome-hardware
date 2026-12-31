@@ -143,6 +143,77 @@ class RollingCameraRecorder:
                 return -1
         return sorted((p for p in files if number(p) >= 0), key=number)
 
+    @staticmethod
+    def _seg_number(path: Path) -> int:
+        try:
+            return int(path.stem.split("-")[1])
+        except (IndexError, ValueError):
+            return -1
+
+    def _all_complete_segments_locked(self) -> list[Path]:
+        """Spooled session segments plus completed ring segments, sorted by number."""
+        by_name: dict[str, Path] = {}
+        if self._session_work is not None:
+            spool = self._session_work / "pre-roll-segments"
+            try:
+                for p in spool.glob("seg-*.ts"):
+                    if self._seg_number(p) >= 0:
+                        by_name[p.name] = p
+            except OSError:
+                pass
+        for p in self._session_spool:
+            if self._seg_number(p) >= 0:
+                by_name[p.name] = p
+        ring_files = self._segments()
+        complete_ring = ring_files[:-1] if len(ring_files) > 1 else []
+        for p in complete_ring:
+            by_name.setdefault(p.name, p)
+        return sorted(by_name.values(), key=self._seg_number)
+
+    def last_complete_segment_name(self) -> str | None:
+        with self._lock:
+            if self._closed or not self._started or self._fallback_active:
+                return None
+            files = self._all_complete_segments_locked()
+            return files[-1].name if files else None
+
+    def snapshot_clip_after(self, after_name: str | None,
+                            segments: int) -> tuple[bytes, str] | None:
+        """Join the newest `segments` complete segments strictly after `after_name`.
+
+        Returns (mpegts_bytes, last_segment_name) or None if not enough fresh
+        complete segments are available yet.  Segments stay contiguous in TS
+        timestamps, so byte concatenation is a valid clip (same as session stop).
+        """
+        wanted = max(2, int(segments))
+        with self._lock:
+            if self._closed or not self._started or self._fallback_active:
+                return None
+            ordered = self._all_complete_segments_locked()
+            if after_name is not None:
+                after_num = self._seg_number(Path(after_name))
+                ordered = [p for p in ordered if self._seg_number(p) > after_num]
+            if len(ordered) < wanted:
+                return None
+            chosen = ordered[-wanted:]
+            nums = [self._seg_number(p) for p in chosen]
+            start = len(chosen) - 1
+            while start > 0 and nums[start] == nums[start - 1] + 1:
+                start -= 1
+            chosen = chosen[start:]
+            if len(chosen) < wanted:
+                return None
+            buf = bytearray()
+            for path in chosen:
+                try:
+                    with open(path, "rb") as fh:
+                        buf.extend(fh.read())
+                except OSError:
+                    return None
+            if not buf:
+                return None
+            return bytes(buf), chosen[-1].name
+
     def _prune_locked(self) -> None:
         files = self._segments()
         for old in files[:-self.keep_segments]:

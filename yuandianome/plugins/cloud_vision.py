@@ -113,6 +113,8 @@ class CloudVisionPlugin(Plugin):
         self._observe_attempts = 0
         self._last_retry_reason: str | None = None
         self._continuous_observe = False
+        self._camera_recorder = None
+        self._ring_cursor: str | None = None
 
     # ------------------------------------------------------------------
     # Plugin lifecycle
@@ -141,8 +143,10 @@ class CloudVisionPlugin(Plugin):
         if mic is not None:
             self._mic_rate = int(getattr(mic, "sample_rate", 16000))
             self._mic_channels = int(getattr(mic, "channels", 2))
-        if not self.rtsp_url:
-            cam = self.manager.get("camera") if self.manager is not None else None
+        cam = self.manager.get("camera") if self.manager is not None else None
+        if cam is not None:
+            self._camera_recorder = getattr(cam, "recorder", None)
+        if not self.rtsp_url and cam is not None:
             base = getattr(cam, "base_recorder", None)
             self.rtsp_url = str(getattr(base, "rtsp_url", "") or "")
         log.info("cloud_vision: ready base=%s device_sn=%s rtsp=%s mic=%sHz/%sch",
@@ -193,6 +197,7 @@ class CloudVisionPlugin(Plugin):
             self._observe_attempts = 0
             self._last_retry_reason = None
             self._continuous_observe = False
+            self._ring_cursor = None
             self._end_reason = "door_closed"
             self._phase = "starting"
             self._thread = threading.Thread(target=self._run_session, args=(self._session_id, self._work_dir),
@@ -890,6 +895,9 @@ class CloudVisionPlugin(Plugin):
                 log.warning("cloud_vision: replaying recorded observe clip %s (%d bytes)",
                             replay, len(raw))
                 return base64.b64encode(raw).decode()
+        ring_clip = self._capture_video_from_ring()
+        if ring_clip:
+            return ring_clip
         if not self.rtsp_url:
             raise CloudVisionError("rtsp_url is not configured")
         urls = [self.rtsp_url]
@@ -906,6 +914,49 @@ class CloudVisionPlugin(Plugin):
                     log.warning("cloud_vision: video capture failed from %s: %s; retrying %s",
                                 url, exc, urls[index + 1])
         raise last_err or CloudVisionError("video clip capture failed")
+
+    def _capture_video_from_ring(self) -> str | None:
+        """Build the observe clip from the always-on pre-roll ring buffer.
+
+        Each call takes the next contiguous ~video_clip_s window of complete
+        TS segments after the previous cursor: no ffmpeg startup latency and no
+        gaps between consecutive monitoring windows.  Falls back to a fresh
+        RTSP capture when the ring is unavailable.
+        """
+        recorder = self._camera_recorder
+        snapshot = getattr(recorder, "snapshot_clip_after", None)
+        if not callable(snapshot):
+            return None
+        segment_s = max(0.1, float(getattr(recorder, "segment_s", 0.4)))
+        wanted = max(2, int(math.ceil(self.video_clip_s / segment_s)))
+        try:
+            if self._ring_cursor is None:
+                self._ring_cursor = recorder.last_complete_segment_name()
+            if self._ring_cursor is None:
+                return None
+            deadline = time.monotonic() + max(self.video_clip_s + 3.0, 5.0)
+            last_seen = self._ring_cursor
+            last_change = time.monotonic()
+            while True:
+                current = recorder.last_complete_segment_name()
+                if current and current != last_seen:
+                    last_seen = current
+                    last_change = time.monotonic()
+                snap = snapshot(self._ring_cursor, wanted)
+                if snap:
+                    raw, last_name = snap
+                    self._ring_cursor = last_name
+                    log.info("cloud_vision: video clip from pre-roll ring %d bytes "
+                             "(%d segs, last=%s)", len(raw), wanted, last_name)
+                    return base64.b64encode(raw).decode()
+                now = time.monotonic()
+                if now >= deadline or now - last_change > 1.5 or self._stop.is_set():
+                    log.info("cloud_vision: pre-roll ring not ready; falling back to RTSP capture")
+                    return None
+                time.sleep(0.1)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cloud_vision: pre-roll ring snapshot failed: %s", exc)
+            return None
 
     def _capture_video_from(self, rtsp_url: str, work_dir: Path) -> str:
         out = Path(work_dir) / "vision_video"

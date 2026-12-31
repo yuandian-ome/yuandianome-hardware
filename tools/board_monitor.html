@@ -305,10 +305,11 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const PHASE_LABEL = {
-  starting: "创建会话", connecting: "连接 WS", ready: "WS 就绪", capturing: "采集 2s 视频",
+  starting: "创建会话", connecting: "连接 WS", ready: "WS 就绪", capturing: "采集 3s 视频",
   observing: "发送 observe", question: "收到提问", recording_answer: "录制回答",
   answering: "识别回答", answer_done: "answer_done", recognized: "识别完成",
-  outcome_done: "等待关门", ending: "发送 end", ended: "会话结束", failed: "失败",
+  outcome_done: "本轮完成，继续监控", retrying: "重试观察", skipped: "暂无新发现，继续监控",
+  ending: "发送 end", ended: "会话结束", failed: "失败",
   cancelled: "已取消", aborted: "已中止", consent_disabled: "未授权跳过", idle: "空闲"
 };
 const PHASE_TAG = {
