@@ -587,6 +587,8 @@ class CloudVisionPlugin(Plugin):
         deadline = time.monotonic() + self.turn_timeout_s
         try:
             while True:
+                if self._door_closed.is_set():
+                    return "door_closed"
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise CloudVisionError("vision conversation timed out")
@@ -636,6 +638,8 @@ class CloudVisionPlugin(Plugin):
                         log.info("cloud_vision: speak kind=%s bytes=%d elapsed=%.2fs (streamed)",
                                  speak_kind, speak_bytes, time.monotonic() - speak_started)
                     if speak_kind == "question":
+                        if self._door_closed.is_set():
+                            return "door_closed"
                         if bool(self.get_settings().get("voiceConsent", False)):
                             self._set_phase("recording_answer")
                             self._send_voice_answer(ws, work_dir)
