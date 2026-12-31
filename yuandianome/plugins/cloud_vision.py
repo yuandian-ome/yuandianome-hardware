@@ -68,10 +68,12 @@ class CloudVisionPlugin(Plugin):
         self.observe_mode = str(s.get("observe_mode", "video") or "video").strip().lower()
         if self.observe_mode not in ("video", "frames"):
             raise ValueError("cloud_vision observe_mode must be 'video' or 'frames'")
-        self.video_clip_s = max(0.5, float(s.get("video_clip_s", 2.0)))
+        self.video_clip_s = max(0.5, float(s.get("video_clip_s", 3.0)))
         self.video_timeout_s = max(1.0, float(s.get("video_timeout_s", 25.0)))
         self.observe_max_attempts = max(1, int(s.get("observe_max_attempts", 4)))
         self.observe_retry_interval_s = max(0.0, float(s.get("observe_retry_interval_s", 0.5)))
+        self.observe_cooldown_s = max(0.0, float(s.get("observe_cooldown_s", 1.5)))
+        self.observe_idle_cooldown_s = max(0.0, float(s.get("observe_idle_cooldown_s", 1.0)))
         self.frame_fps = max(1, int(s.get("frame_fps", 4)))
         self.frame_width = max(160, int(s.get("frame_width", 640)))
         self.frame_timeout_s = max(1.0, float(s.get("frame_timeout_s", 25.0)))
@@ -110,6 +112,7 @@ class CloudVisionPlugin(Plugin):
         self._ready_started = False
         self._observe_attempts = 0
         self._last_retry_reason: str | None = None
+        self._continuous_observe = False
 
     # ------------------------------------------------------------------
     # Plugin lifecycle
@@ -189,6 +192,7 @@ class CloudVisionPlugin(Plugin):
             self._last_ended = None
             self._observe_attempts = 0
             self._last_retry_reason = None
+            self._continuous_observe = False
             self._end_reason = "door_closed"
             self._phase = "starting"
             self._thread = threading.Thread(target=self._run_session, args=(self._session_id, self._work_dir),
@@ -297,7 +301,7 @@ class CloudVisionPlugin(Plugin):
                 log.info("cloud_vision: timing observe_sent=%.2fs total=%.2fs",
                          time.monotonic() - t0, time.monotonic() - t_session)
             self._converse(ws, work_dir)
-            if self._phase != "skipped":
+            if self._phase != "ended":
                 self._set_phase("outcome_done")
 
             self._wait_for_door_and_end(ws)
@@ -485,10 +489,55 @@ class CloudVisionPlugin(Plugin):
                         err.decode("utf-8", "replace")[-300:])
 
     def _converse(self, ws, work_dir: Path) -> None:
+        """Keep observing while the door stays open.
+
+        After each handled item (committed candidate, answered question, aborted
+        candidate) or an exhausted retry window, wait a short cooldown and capture
+        a fresh observe clip so multiple items can be handled in one session.
+        """
+        self._continuous_observe = False
+        outcome = self._converse_once(ws, work_dir)
+        capture_failures = 0
+        while outcome not in ("ended", "door_closed", "stop"):
+            if self._door_closed.is_set() or self._stop.is_set():
+                return
+            self._set_phase("outcome_done")
+            cooldown = (self.observe_idle_cooldown_s
+                        if outcome == "exhausted" else self.observe_cooldown_s)
+            log.info("cloud_vision: monitor continue (last=%s, cooldown=%.1fs)",
+                     outcome, cooldown)
+            if cooldown > 0 and self._door_closed.wait(cooldown):
+                return
+            if self._door_closed.is_set() or self._stop.is_set():
+                return
+            self._continuous_observe = True
+            self._observe_attempts = 0
+            try:
+                payload = self._capture_observe_payload(work_dir)
+            except Exception as exc:  # noqa: BLE001
+                capture_failures += 1
+                log.warning("cloud_vision: monitor capture failed (%d/3): %s",
+                            capture_failures, exc)
+                if capture_failures >= 3:
+                    raise CloudVisionError(
+                        "monitor capture failed repeatedly: %s" % exc) from exc
+                outcome = "exhausted"
+                continue
+            capture_failures = 0
+            if self._door_closed.is_set() or self._stop.is_set():
+                return
+            self._observe_attempts = 1
+            ws.send_json(payload)
+            log.info("cloud_vision: monitor observe sent (attempt 1/%d)",
+                     self.observe_max_attempts)
+            outcome = self._converse_once(ws, work_dir)
+
+    def _converse_once(self, ws, work_dir: Path) -> str:
         speak_kind = None
         aplay_proc = None
         speak_bytes = 0
         speak_started = None
+        continuous = self._continuous_observe
         deadline = time.monotonic() + self.turn_timeout_s
         try:
             while True:
@@ -500,6 +549,8 @@ class CloudVisionPlugin(Plugin):
                 except WebSocketTimeout:
                     if self._stop.is_set():
                         raise CloudVisionError("service shutting down")
+                    if self._door_closed.is_set():
+                        return "door_closed"
                     continue
                 except WebSocketClosed as exc:
                     raise CloudVisionError(str(exc)) from exc
@@ -559,26 +610,28 @@ class CloudVisionPlugin(Plugin):
                     log.warning("cloud_vision: observe retry requested (reason=%s, attempt=%d/%d)",
                                 reason, self._observe_attempts, self.observe_max_attempts)
                     if self._door_closed.is_set() or self._stop.is_set():
-                        return
+                        return "door_closed"
                     if self._observe_attempts >= self.observe_max_attempts:
-                        self._set_phase("skipped")
                         log.warning("cloud_vision: observe retries exhausted (%d attempts, last=%s); "
-                                    "ending without recording",
+                                    "will keep monitoring while door stays open",
                                     self._observe_attempts, reason)
-                        return
-                    self._set_phase("retrying")
+                        return "exhausted"
+                    if not continuous:
+                        self._set_phase("retrying")
                     if self.observe_retry_interval_s:
                         if self._door_closed.wait(self.observe_retry_interval_s):
-                            return
+                            return "door_closed"
                     if self._stop.is_set():
-                        return
+                        return "stop"
                     self._observe_attempts += 1
-                    self._set_phase("capturing")
+                    if not continuous:
+                        self._set_phase("capturing")
                     payload = self._capture_observe_payload(work_dir)
                     if self._door_closed.is_set() or self._stop.is_set():
                         log.info("cloud_vision: door closed during observe retry; skipping send")
-                        return
-                    self._set_phase("observing")
+                        return "door_closed"
+                    if not continuous:
+                        self._set_phase("observing")
                     ws.send_json(payload)
                     log.info("cloud_vision: retry observe sent (attempt %d/%d reason=%s)",
                              self._observe_attempts, self.observe_max_attempts, reason)
@@ -592,18 +645,18 @@ class CloudVisionPlugin(Plugin):
                     continue
                 if t == "answer_done":
                     self._set_phase("answer_done")
-                    return
+                    return "resolved"
                 if t == "candidate":
                     self._last_candidate = msg
                     self._write_status()
                     self._set_phase("recognized")
-                    return
+                    return "resolved"
                 if t == "aborted":
                     self._set_phase("aborted")
-                    return
+                    return "resolved"
                 if t == "ended":
                     self._last_ended = msg
-                    return
+                    return "ended"
                 if t == "error":
                     raise CloudVisionError("server error: %s" % msg.get("message"))
         finally:

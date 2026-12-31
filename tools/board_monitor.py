@@ -85,7 +85,7 @@ PHASE_META = {
     "answering": ("cloud", "上传回答，等待识别", "WS → audio_end，等待 answer_ack/done"),
     "answer_done": ("cloud", "WS ← answer_done", "回答已确认"),
     "recognized": ("cloud", "WS ← candidate（识别结果）", ""),
-    "outcome_done": ("cloud", "识别完成，等待关门", ""),
+    "outcome_done": ("cloud", "本轮处理完成，继续监控中", "门还开着：自动继续采集观察，等待下一次动作"),
     "skipped": ("warn", "未识别到有效动作，本次跳过记录", "重试次数用尽，不写库"),
     "ending": ("cloud", "WS → end", "发送 end，等待 ended"),
     "ended": ("cloud", "WS ← ended（已写库）", "observation / inventory 已写入"),

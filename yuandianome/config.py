@@ -81,7 +81,7 @@ DEFAULT_CLOUD_VISION_SETTINGS = {
     "zone": "cold_front",
     "rtsp_url": "rtsp://127.0.0.1/live/0", "ffmpeg": "ffmpeg",
     "transport": "tcp", "aplay": "aplay", "speaker_device": "hw:0,0",
-    "observe_mode": "video", "video_clip_s": 2.0, "video_timeout_s": 25.0,
+    "observe_mode": "video", "video_clip_s": 3.0, "video_timeout_s": 25.0,
     "observe_delay_s": 0.0, "frame_fps": 4, "frame_width": 640,
     "frame_timeout_s": 25.0, "answer_record_s": 5.0,
     "turn_timeout_s": 150.0, "request_timeout_s": 10.0,

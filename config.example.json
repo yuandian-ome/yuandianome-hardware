@@ -131,8 +131,12 @@
         "verify_tls": true,
         "status_path": "/yuandianome/state/cloud-vision-status.json",
         "observe_mode": "video",
-        "video_clip_s": 2.0,
+        "video_clip_s": 3.0,
         "video_timeout_s": 25.0,
+        "observe_max_attempts": 4,
+        "observe_retry_interval_s": 0.5,
+        "observe_cooldown_s": 1.5,
+        "observe_idle_cooldown_s": 1.0,
         "fallback_rtsp_url": ""
       }
     },

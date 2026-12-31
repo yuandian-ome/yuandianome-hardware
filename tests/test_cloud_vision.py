@@ -90,6 +90,8 @@ class FakeWs:
         self.connected = False
         self.closed = False
         self.auto_answer_done = False
+        self.auto_candidate = False
+        self.candidate_seq = 0
         self.observe_retry_reasons = []
         self.ended_written = [{"name": "牛奶"}]
 
@@ -109,6 +111,12 @@ class FakeWs:
                 reason = self.observe_retry_reasons.pop(0)
                 self.inbox.append({"type": "observe_retry", "reason": reason,
                                    "message": "soft retry"})
+                return
+            if self.auto_candidate:
+                self.candidate_seq += 1
+                self.inbox.append({"type": "candidate", "candidateId": self.candidate_seq,
+                                   "status": "committed", "action": "put_in",
+                                   "name": "牛奶", "count": 1, "unit": "瓶"})
                 return
             self.inbox.append({"type": "question", "candidateId": 1,
                                "question": "你刚放进冰箱的是什么？"})
@@ -323,24 +331,31 @@ class CloudVisionPluginTests(unittest.TestCase):
         self.wait_phase("ended")
         self.assertEqual(self.plugin._last_ended["status"], "DONE")
 
-    def test_observe_retry_exhausted_skips_without_error(self):
+    def test_observe_retry_exhausted_keeps_monitoring_without_error(self):
         self.plugin.observe_mode = "video"
-        self.plugin.observe_max_attempts = 3
+        self.plugin.observe_max_attempts = 2
         self.plugin.observe_retry_interval_s = 0.01
+        self.plugin.observe_idle_cooldown_s = 0.05
         self.plugin.startup()
         self.plugin._capture_video = lambda work_dir: "VklERU8="
         self.ws.ended_written = []
-        self.ws.observe_retry_reasons = ["no_food"] * 10
+        self.ws.observe_retry_reasons = ["no_food"] * 100
         self.install_fake_aplay()
         self.plugin.on_event(Event(SESSION_STARTED, 1.0,
                                    {"session_id": "s-skip", "work_dir": str(self.work)}))
-        self.wait_phase("skipped")
-        observes = [op[1] for op in self.ws.sent
-                    if op[0] == "json" and op[1].get("type") == "observe"]
-        self.assertEqual(len(observes), 3)
-        self.assertEqual(self.plugin._observe_attempts, 3)
+        observes = []
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end:
+            observes = [op[1] for op in self.ws.sent
+                        if op[0] == "json" and op[1].get("type") == "observe"]
+            if len(observes) >= 4:
+                break
+            time.sleep(0.02)
+        # 2 attempts in the first window, then another monitoring window after cooldown.
+        self.assertGreaterEqual(len(observes), 4)
         self.assertEqual(self.plugin._last_retry_reason, "no_food")
         self.assertIsNone(self.plugin._last_error)
+        self.assertEqual(self.plugin._phase, "outcome_done")
         types = [op[1].get("type") for op in self.ws.sent if op[0] == "json"]
         self.assertNotIn("audio_end", types)
         self.assertFalse(any(op[0] == "binary" for op in self.ws.sent))
@@ -349,6 +364,56 @@ class CloudVisionPluginTests(unittest.TestCase):
         self.wait_phase("ended")
         self.assertEqual(self.plugin._last_ended["status"], "DONE")
         self.assertEqual(self.plugin._last_ended["written"], [])
+
+    def test_continuous_monitoring_after_committed_candidate(self):
+        self.plugin.observe_mode = "video"
+        self.plugin.observe_cooldown_s = 0.05
+        self.plugin.startup()
+        self.plugin._capture_video = lambda work_dir: "VklERU8="
+        self.ws.auto_candidate = True
+        self.install_fake_aplay()
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-cont", "work_dir": str(self.work)}))
+        observes = []
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end:
+            observes = [op[1] for op in self.ws.sent
+                        if op[0] == "json" and op[1].get("type") == "observe"]
+            if len(observes) >= 2:
+                break
+            time.sleep(0.02)
+        self.assertGreaterEqual(len(observes), 2)
+        self.assertEqual(self.plugin._phase, "outcome_done")
+        self.assertIsNone(self.plugin._last_error)
+        self.assertFalse(any(op[1].get("type") == "end"
+                             for op in self.ws.sent if op[0] == "json"))
+        self.plugin.on_event(Event(DOOR_CLOSED, 2.0,
+                                   {"session_id": "s-cont", "reason": "distance_returned"}))
+        self.wait_phase("ended")
+        self.assertEqual(self.plugin._last_ended["status"], "DONE")
+
+    def test_continuous_monitoring_after_answer(self):
+        self.plugin.observe_mode = "frames"
+        self.plugin.observe_cooldown_s = 0.05
+        self.plugin.answer_record_s = 0.2
+        self.plugin.startup()
+        self.plugin._capture_frames = lambda work_dir: ["Zm9v"] * 5
+        self.install_fake_aplay()
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-cont-answer", "work_dir": str(self.work)}))
+        observes = []
+        end = time.monotonic() + 8.0
+        while time.monotonic() < end:
+            observes = [op[1] for op in self.ws.sent
+                        if op[0] == "json" and op[1].get("type") == "observe"]
+            if len(observes) >= 2:
+                break
+            time.sleep(0.02)
+        self.assertGreaterEqual(len(observes), 2)
+        self.assertIsNone(self.plugin._last_error)
+        self.plugin.on_event(Event(DOOR_CLOSED, 2.0,
+                                   {"session_id": "s-cont-answer", "reason": "distance_returned"}))
+        self.wait_phase("ended")
 
     def test_answer_vad_stops_after_silence(self):
         self.plugin.answer_vad_enabled = True
