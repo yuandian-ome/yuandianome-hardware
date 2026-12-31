@@ -242,6 +242,7 @@ class Preview:
         cap = None
         last_enc = 0.0
         fails = 0
+        last_forward_try = 0.0
         while True:
             with self.lock:
                 need = self.clients > 0
@@ -256,6 +257,10 @@ class Preview:
                 time.sleep(0.4)
                 continue
             if cap is None:
+                now = time.time()
+                if now - last_forward_try >= 3.0:
+                    last_forward_try = now
+                    ensure_adb_forward()
                 try:
                     cap = cv2.VideoCapture(RTSP_URL, cv2.CAP_FFMPEG)
                 except Exception as exc:
@@ -328,6 +333,7 @@ class BoardMonitor:
         self.event_seq = 0
         self._last_preroll_warn = 0.0
         self._last_generic_warn = {}
+        self._last_forward_ts = 0.0
         self._stop = threading.Event()
         threading.Thread(target=self._poll_loop, name="board-poll", daemon=True).start()
 
@@ -358,6 +364,11 @@ class BoardMonitor:
             self.info = info
             self._process_log_lines(log_lines)
             self._process_states(states)
+        # adb forward 会随板子重启 / adb server 重连丢失，定期补回来
+        now = time.time()
+        if now - self._last_forward_ts >= 10.0:
+            self._last_forward_ts = now
+            ensure_adb_forward()
         self._capture_artifacts(states)
 
     # ------------------------------------------------------------------
