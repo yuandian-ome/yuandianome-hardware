@@ -17,7 +17,10 @@ shows the largest increase above its own baseline (logical OR).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import logging
+import math
+from pathlib import Path
 from statistics import median
 import time
 
@@ -74,6 +77,9 @@ class VL53L1XPlugin(Plugin):
         self.baseline_mm: float | None = None
         self._last_valid_mm: float | None = None
         self._last_valid_at: float | None = None
+        self.sim_distance_path = Path(str(
+            self.settings.get("sim_distance_path") or "/yuandianome/state/sim-distance.json"))
+        self._sim_active = False
 
         # Open sensors independently: one absent/unplugged sensor must not stop
         # the remaining sensor from keeping the door recorder alive.
@@ -126,6 +132,50 @@ class VL53L1XPlugin(Plugin):
                 self._calibration_samples[index].append(float(reading.distance_mm))
         return readings
 
+    def _read_sim_override(self) -> float | None:
+        """Debug hook: when the sim-distance.json file exists, use its value.
+
+        File format: {"distance_mm": 27} (absolute fused distance seen by the
+        door state machine).  Deleting the file immediately returns to the
+        real VL53L1X sensors.
+        """
+        try:
+            raw = json.loads(self.sim_distance_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        try:
+            value = float(raw.get("distance_mm"))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value < 0 or value > 10000:
+            return None
+        return value
+
+    def _read_simulated(self, value: float) -> DistanceReading:
+        now = time.monotonic()
+        if self._baselines is None:
+            for index in range(len(self.devices)):
+                if len(self._calibration_samples[index]) < 10000:
+                    self._calibration_samples[index].append(float(value))
+        samples = tuple(
+            DistanceSensorSample(
+                name=spec.name,
+                bus_path=spec.bus_path,
+                address=spec.address,
+                valid=True,
+                distance_mm=float(value),
+                raw_status=9,
+                error=None,
+                baseline_mm=None if self._baselines is None else self._baselines[index],
+            )
+            for index, spec in enumerate(self.devices)
+        )
+        self._last_valid_mm = float(value)
+        self._last_valid_at = now
+        return DistanceReading(True, float(value), 9, now, None, samples)
+
     def finalize_baseline(self, baseline_mm: float, calibrated: bool = True) -> None:
         """Freeze the closed-door baseline after the main calibration pass.
 
@@ -159,6 +209,16 @@ class VL53L1XPlugin(Plugin):
 
     def read(self, timeout_s: float | None = None) -> DistanceReading:
         timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        sim = self._read_sim_override()
+        if sim is not None:
+            if not self._sim_active:
+                log.warning("distance simulation ACTIVE: %.1f mm (%s)",
+                            sim, self.sim_distance_path)
+                self._sim_active = True
+            return self._read_simulated(sim)
+        if self._sim_active:
+            log.info("distance simulation cleared; using real VL53L1X sensors")
+            self._sim_active = False
         readings = self._read_each(timeout)
         valid = [(index, reading) for index, reading in enumerate(readings)
                  if reading.valid and reading.distance_mm is not None]

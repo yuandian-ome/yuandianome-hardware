@@ -99,6 +99,21 @@ class RollingCameraTests(unittest.TestCase):
         self.assertEqual(cam.settings["pre_roll_s"], 4.0)
         self.assertEqual(cam.settings["pre_roll_segment_s"], 0.4)
 
+    def test_snapshot_clip_after_joins_fresh_complete_segments(self):
+        ring = _TMP / ("snap_" + uuid.uuid4().hex)
+        ring.mkdir()
+        for i in range(12):
+            (ring / ("seg-%06d.ts" % i)).write_bytes(bytes([i]) * 10)
+        rec = self.make(ring)
+        rec._started = True
+        # active segment is seg-000011.ts, so only 0..10 are complete
+        snap = rec.snapshot_clip_after("seg-000003.ts", 4)
+        self.assertIsNotNone(snap)
+        raw, last = snap
+        self.assertEqual(last, "seg-000010.ts")
+        self.assertEqual(raw, b"".join(bytes([i]) * 10 for i in range(7, 11)))
+        self.assertIsNone(rec.snapshot_clip_after("seg-000009.ts", 4))
+
 
 class RollingMicrophoneTests(unittest.TestCase):
     def test_pre_roll_is_exactly_the_configured_window_and_stop_keeps_ring(self):

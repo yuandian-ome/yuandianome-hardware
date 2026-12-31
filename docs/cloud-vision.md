@@ -7,12 +7,19 @@ session.started
   → POST /app-api/ome/vision/start (deviceSn + requestId，服务端返回 sessionNo)
   → WSS /app-api/ome/vision/voice?sessionNo=...
   → hello / ready
-  → ffmpeg -c:v copy -t 2 从 RTSP 截 2 秒 H.265 MPEG-TS → observe {video: base64}
+  → 优先从云视觉专用子码流 ring buffer（/dev/shm/yuandianome-vision-ring）连续拼 3 秒
+    H.265 MPEG-TS（无 ffmpeg 启动延迟、连续无空档、上传码率低），不可用时回退 ffmpeg 从 RTSP 截 3 秒
+    → observe {video: base64}
   → 服务器 FFmpeg 抽 5 帧（板端不解码）
+  → 若方向不清/没看到物品：服务端返回 observe_retry（软结果，不算失败），
+    门仍开着时板端自动重拍并重发 observe，最多 observe_max_attempts 次；
+    用尽后仍保持监控，等待 observe_idle_cooldown_s 后再开始下一轮观察
   → question + speak_start + 二进制 PCM（24000Hz） + speak_done
   → aplay 播放问题
   → 从 audio.pcm 的当前位置录 5 秒 → 左声道 16k PCM → 二进制帧 → audio_end
   → answer_ack / answer_done
+  → 本轮处理完成后（committed / answer_done / aborted（取消）），只要门还开着，
+    等待 observe_cooldown_s 后继续截下一段视频并 observe（一轮会话可处理多个物品）
 door.closed
   → WS end (reason door_closed / timeout)
   → ended（服务端此时才写 observation / inventory belief）
@@ -38,7 +45,7 @@ door.closed
     "aplay": "aplay",
     "speaker_device": "hw:0,0",
     "observe_mode": "video",
-    "video_clip_s": 2.0,
+    "video_clip_s": 3.0,
     "answer_record_s": 5.0
   }
 }
@@ -55,8 +62,13 @@ door.closed
 | 参数 | 默认 | 说明 |
 |---|---:|---|
 | `observe_mode` | `video` | `video`：传短 clip；`frames`：兼容旧板端 5 帧上传 |
-| `video_clip_s` | `2.0` | 板端 stream-copy 多长的 H.265 视频（不重编码） |
+| `video_clip_s` | `3.0` | 板端 stream-copy 多长的 H.265 视频（不重编码） |
+| `vision_ring_dir` | `/dev/shm/yuandianome-vision-ring` | 云视觉子码流预录分段目录（ring buffer） |
 | `video_timeout_s` | `25` | 截短 clip 的超时 |
+| `observe_max_attempts` | `4` | 每一轮观察最多发送几次 observe（含首次；重试耗尽后继续下一轮监控） |
+| `observe_retry_interval_s` | `0.5` | 收到 observe_retry 后重拍前的等待秒数（门关会立即中断） |
+| `observe_cooldown_s` | `1.5` | 一轮识别/问答完成后，开始下一轮观察前的等待秒数 |
+| `observe_idle_cooldown_s` | `1.0` | 重试次数用尽后，开始下一轮观察前的等待秒数 |
 | `observe_delay_s` | `0.0` | 门开事件后延迟多久开始截视频 |
 | `frame_fps` | `4` | 仅 `observe_mode=frames` 时使用 |
 | `frame_width` | `640` | 仅 `frames` 模式帧宽度 |

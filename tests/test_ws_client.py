@@ -5,7 +5,7 @@ import socket
 import threading
 import unittest
 
-from yuandianome.ws_client import WebSocketClient, WebSocketClosed
+from yuandianome.ws_client import WebSocketClient, WebSocketClosed, WebSocketTimeout
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -67,6 +67,44 @@ class WsClientTests(unittest.TestCase):
             srv.close()
             th.join(timeout=2)
         self.assertEqual(errors, [])
+
+    def test_timeout_mid_frame_resumes_without_desync(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def server():
+            conn, _ = srv.accept()
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += conn.recv(4096)
+            m = re.search(br"Sec-WebSocket-Key: ([^\r\n]+)", data)
+            accept = base64.b64encode(hashlib.sha1(m.group(1) + _GUID.encode()).digest()).decode()
+            conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                          "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" % accept).encode())
+            frame = _frame(0x1, b"hello-world")
+            # split inside the payload so the client times out mid-frame
+            conn.sendall(frame[:4])
+            import time
+            time.sleep(0.3)
+            conn.sendall(frame[4:] + _frame(0x2, b"\x01\x02"))
+            time.sleep(0.3)
+            conn.close()
+
+        th = threading.Thread(target=server, daemon=True)
+        th.start()
+        ws = WebSocketClient("ws://127.0.0.1:%d/test" % port, timeout_s=2).connect()
+        try:
+            with self.assertRaises(WebSocketTimeout):
+                ws.recv(timeout=0.1)
+            self.assertEqual(ws.recv(timeout=2), ("text", "hello-world"))
+            self.assertEqual(ws.recv(timeout=2), ("binary", b"\x01\x02"))
+        finally:
+            ws.close()
+            srv.close()
+            th.join(timeout=2)
 
 
 if __name__ == "__main__":

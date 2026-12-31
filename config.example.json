@@ -121,13 +121,23 @@
         "frame_width": 640,
         "frame_timeout_s": 25.0,
         "answer_record_s": 5.0,
+        "answer_vad_enabled": true,
+        "vad_silence_s": 0.8,
+        "vad_onset_rms": 1600.0,
+        "vad_silence_rms": 1200.0,
+        "vad_min_speech_s": 0.2,
         "turn_timeout_s": 150.0,
         "request_timeout_s": 10.0,
         "verify_tls": true,
         "status_path": "/yuandianome/state/cloud-vision-status.json",
         "observe_mode": "video",
-        "video_clip_s": 2.0,
-        "video_timeout_s": 25.0
+        "video_clip_s": 3.0,
+        "video_timeout_s": 25.0,
+        "observe_max_attempts": 4,
+        "observe_retry_interval_s": 0.5,
+        "observe_cooldown_s": 1.5,
+        "observe_idle_cooldown_s": 1.0,
+        "fallback_rtsp_url": ""
       }
     },
     {

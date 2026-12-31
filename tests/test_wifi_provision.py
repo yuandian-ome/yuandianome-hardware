@@ -270,5 +270,119 @@ class StationConnectFlowTests(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class DnsWatchdogTests(unittest.TestCase):
+    def _provisioner(self, d):
+        prov = WifiProvisioner(wifi_dir=d, status_path=d / "status.json")
+        prov.stop_event = threading.Event()
+        return prov
+
+    def test_restores_nameservers_after_udhcpc_strips_them(self):
+        d = _TEST_TMP / ("dns_case_" + uuid.uuid4().hex)
+        d.mkdir()
+        resolv = d / "resolv.conf"
+        try:
+            prov = self._provisioner(d)
+            prov._dns_servers = ["192.168.5.1"]
+            resolv.write_text("", encoding="utf-8")
+            with patch("yuandianome.wifi_provision.RESOLV_CONF", resolv):
+                prov._ensure_resolv_conf()
+            self.assertEqual(resolv.read_text(encoding="utf-8"),
+                             "nameserver 192.168.5.1\n")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_keeps_existing_nameservers(self):
+        d = _TEST_TMP / ("dns_case_" + uuid.uuid4().hex)
+        d.mkdir()
+        resolv = d / "resolv.conf"
+        try:
+            prov = self._provisioner(d)
+            prov._dns_servers = ["192.168.5.1"]
+            resolv.write_text("nameserver 10.0.0.1 # wlan0\n", encoding="utf-8")
+            with patch("yuandianome.wifi_provision.RESOLV_CONF", resolv):
+                prov._ensure_resolv_conf()
+            self.assertEqual(resolv.read_text(encoding="utf-8"),
+                             "nameserver 10.0.0.1 # wlan0\n")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_does_not_invent_nameservers_without_a_lease(self):
+        d = _TEST_TMP / ("dns_case_" + uuid.uuid4().hex)
+        d.mkdir()
+        resolv = d / "resolv.conf"
+        try:
+            prov = self._provisioner(d)
+            resolv.write_text("", encoding="utf-8")
+            with patch("yuandianome.wifi_provision.RESOLV_CONF", resolv):
+                prov._ensure_resolv_conf()
+            self.assertEqual(resolv.read_text(encoding="utf-8"), "")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_station_connect_captures_dhcp_nameservers(self):
+        d = _TEST_TMP / ("dns_case_" + uuid.uuid4().hex)
+        d.mkdir()
+        try:
+            conf = d / "candidate.conf"
+            conf.write_text(make_wpa_supplicant_config("Home", "password"), encoding="utf-8")
+            prov = self._provisioner(d)
+            proc = DummyProc()
+            with patch.object(prov, "_prepare_managed"), \
+                    patch.object(prov, "_wpa_status",
+                                 return_value={"wpa_state": "COMPLETED", "ssid": "Home"}), \
+                    patch.object(prov, "_ipv4_address", return_value="192.168.20.9"), \
+                    patch.object(prov, "_read_nameservers", return_value=["192.168.5.1"]), \
+                    patch("yuandianome.wifi_provision.subprocess.Popen", return_value=proc):
+                self.assertTrue(prov._station_connect(conf))
+            self.assertEqual(prov._dns_servers, ["192.168.5.1"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_read_nameservers_ignores_malformed_duplicate_prefix(self):
+        d = _TEST_TMP / ("dns_case_" + uuid.uuid4().hex)
+        d.mkdir()
+        resolv = d / "resolv.conf"
+        try:
+            prov = self._provisioner(d)
+            resolv.write_text(
+                "nameserver nameserver 192.168.5.1 # wlan0\n"
+                "nameserver 223.5.5.5\n",
+                encoding="utf-8")
+            with patch("yuandianome.wifi_provision.RESOLV_CONF", resolv):
+                self.assertEqual(prov._read_nameservers(), ["223.5.5.5"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_ensure_resolv_conf_repairs_malformed_file(self):
+        d = _TEST_TMP / ("dns_case_" + uuid.uuid4().hex)
+        d.mkdir()
+        resolv = d / "resolv.conf"
+        try:
+            prov = self._provisioner(d)
+            prov._dns_servers = ["192.168.5.1"]
+            resolv.write_text("nameserver nameserver 192.168.5.1 # wlan0\n", encoding="utf-8")
+            with patch("yuandianome.wifi_provision.RESOLV_CONF", resolv):
+                prov._ensure_resolv_conf()
+            self.assertEqual(resolv.read_text(encoding="utf-8"),
+                             "nameserver 192.168.5.1\n")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_ensure_resolv_conf_accepts_legacy_full_line_cache(self):
+        d = _TEST_TMP / ("dns_case_" + uuid.uuid4().hex)
+        d.mkdir()
+        resolv = d / "resolv.conf"
+        try:
+            prov = self._provisioner(d)
+            prov._dns_servers = ["nameserver 192.168.5.1 # wlan0"]
+            resolv.write_text("", encoding="utf-8")
+            with patch("yuandianome.wifi_provision.RESOLV_CONF", resolv):
+                prov._ensure_resolv_conf()
+            self.assertEqual(resolv.read_text(encoding="utf-8"),
+                             "nameserver 192.168.5.1\n")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

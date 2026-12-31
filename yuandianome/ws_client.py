@@ -109,7 +109,8 @@ class WebSocketClient:
             raise WebSocketError("websocket accept header mismatch")
         return self
 
-    def _read_exact(self, n: int, timeout: float | None) -> bytes:
+    def _fill(self, n: int, timeout: float | None) -> None:
+        """Ensure the receive buffer has at least n bytes, preserving data on timeout."""
         if self.sock is None:
             raise WebSocketClosed("websocket not connected")
         if timeout is not None:
@@ -125,9 +126,6 @@ class WebSocketClient:
                 self._closed = True
                 raise WebSocketClosed("websocket connection closed")
             self._buf.extend(chunk)
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
         if self.sock is None or self._closed:
@@ -140,7 +138,16 @@ class WebSocketClient:
             lo = bytes([0x80 | 126]) + struct.pack("!H", n)
         else:
             lo = bytes([0x80 | 127]) + struct.pack("!Q", n)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        if payload:
+            # XOR the whole payload in C instead of a per-byte Python loop:
+            # 624 KB observe videos used to spend ~2.5 s just masking here.
+            repeat = mask * (n // 4 + (1 if n % 4 else 0))
+            if len(repeat) > n:
+                repeat = repeat[:n]
+            masked = (int.from_bytes(payload, "big") ^
+                      int.from_bytes(repeat, "big")).to_bytes(n, "big")
+        else:
+            masked = b""
         frame = bytes([0x80 | opcode]) + lo + mask + masked
         with self._send_lock:
             self.sock.sendall(frame)
@@ -158,18 +165,30 @@ class WebSocketClient:
     def recv(self, timeout: float | None = None) -> tuple[str, Any]:
         """Return ("text", str) / ("binary", bytes); raise WebSocketTimeout."""
         while True:
-            b1, b2 = self._read_exact(2, timeout)
+            # Parse only from complete buffered frames.  If a timeout happens
+            # half-way through a frame, bytes stay in self._buf and the next
+            # recv() resumes the same frame instead of desynchronising.
+            self._fill(2, timeout)
+            b1, b2 = self._buf[0], self._buf[1]
             fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             if masked:
                 raise WebSocketError("server frame must not be masked")
             n = b2 & 0x7F
+            header = 2
             if n == 126:
-                n = struct.unpack("!H", self._read_exact(2, timeout))[0]
+                self._fill(4, timeout)
+                n = struct.unpack("!H", bytes(self._buf[2:4]))[0]
+                header = 4
             elif n == 127:
-                n = struct.unpack("!Q", self._read_exact(8, timeout))[0]
-            payload = self._read_exact(n, timeout) if n else b""
+                self._fill(10, timeout)
+                n = struct.unpack("!Q", bytes(self._buf[2:10]))[0]
+                header = 10
+            total = header + n
+            self._fill(total, timeout)
+            payload = bytes(self._buf[header:total])
+            del self._buf[:total]
 
             if opcode == 0x8:  # close
                 code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 1000
