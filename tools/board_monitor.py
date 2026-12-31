@@ -79,12 +79,14 @@ PHASE_META = {
     "ready": ("cloud", "WS 就绪", "hello → ready"),
     "capturing": ("cloud", "采集 2s 视频", "ffmpeg stream-copy from RTSP"),
     "observing": ("cloud", "WS → observe（发送视频）", "服务端抽 5 帧 → 拼图 → Qwen 识别"),
+    "retrying": ("warn", "未看清，重新采集观察", "服务端返回 observe_retry，门仍开着，自动重试"),
     "question": ("cloud", "WS ← question（收到提问）", "等待用户语音回答"),
     "recording_answer": ("audio", "录制回答 5s", "从 audio.pcm 采集 → WS → audio"),
     "answering": ("cloud", "上传回答，等待识别", "WS → audio_end，等待 answer_ack/done"),
     "answer_done": ("cloud", "WS ← answer_done", "回答已确认"),
     "recognized": ("cloud", "WS ← candidate（识别结果）", ""),
     "outcome_done": ("cloud", "识别完成，等待关门", ""),
+    "skipped": ("warn", "未识别到有效动作，本次跳过记录", "重试次数用尽，不写库"),
     "ending": ("cloud", "WS → end", "发送 end，等待 ended"),
     "ended": ("cloud", "WS ← ended（已写库）", "observation / inventory 已写入"),
     "failed": ("error", "会话失败", ""),
@@ -703,6 +705,10 @@ class BoardMonitor:
             detail = cv["last_error"]
             data["error"] = cv["last_error"]
             dedupe = "%s:failed:%s" % (sid, cv["last_error"])
+        elif phase in ("retrying", "skipped") and cv.get("last_retry_reason"):
+            reason = cv["last_retry_reason"]
+            detail = "原因：%s" % reason
+            data["reason"] = reason
         elif phase == "starting" and cv.get("session_no"):
             data["session_no"] = cv["session_no"]
         self._add_event(tag, title, detail, data, session=sid, time_str=now_t, dedupe_key=dedupe)

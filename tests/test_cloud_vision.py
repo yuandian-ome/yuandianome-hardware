@@ -90,6 +90,8 @@ class FakeWs:
         self.connected = False
         self.closed = False
         self.auto_answer_done = False
+        self.observe_retry_reasons = []
+        self.ended_written = [{"name": "牛奶"}]
 
     def connect(self):
         self.connected = True
@@ -103,6 +105,11 @@ class FakeWs:
         if t == "hello":
             self.inbox.append({"type": "ready", "protocolVersion": 1})
         elif t == "observe":
+            if self.observe_retry_reasons:
+                reason = self.observe_retry_reasons.pop(0)
+                self.inbox.append({"type": "observe_retry", "reason": reason,
+                                   "message": "soft retry"})
+                return
             self.inbox.append({"type": "question", "candidateId": 1,
                                "question": "你刚放进冰箱的是什么？"})
             self.inbox.append({"type": "speak_start", "kind": "question", "candidateId": 1})
@@ -120,7 +127,7 @@ class FakeWs:
             self.inbox.append({"type": "answer_done", "candidateId": 1})
         elif t == "end":
             self.inbox.append({"type": "ended", "status": "DONE", "reason": obj.get("reason"),
-                               "written": [{"name": "牛奶"}]})
+                               "written": self.ended_written})
 
     def send_binary(self, data):
         self.sent.append(("binary", len(data)))
@@ -292,6 +299,56 @@ class CloudVisionPluginTests(unittest.TestCase):
                                    {"session_id": "s-video", "reason": "distance_returned"}))
         self.wait_phase("ended")
         self.assertEqual(self.plugin._last_ended["status"], "DONE")
+
+    def test_observe_retry_recaptures_while_door_open(self):
+        self.plugin.observe_mode = "video"
+        self.plugin.observe_retry_interval_s = 0.01
+        self.plugin.startup()
+        self.plugin._capture_video = lambda work_dir: "VklERU8="
+        self.ws.observe_retry_reasons = ["direction_unknown"]
+        self.install_fake_aplay()
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-retry", "work_dir": str(self.work)}))
+        self.wait_phase("outcome_done")
+        observes = [op[1] for op in self.ws.sent
+                    if op[0] == "json" and op[1].get("type") == "observe"]
+        self.assertEqual(len(observes), 2)
+        self.assertEqual(observes[0].get("video"), "VklERU8=")
+        self.assertEqual(observes[1].get("video"), "VklERU8=")
+        self.assertEqual(self.plugin._observe_attempts, 2)
+        self.assertEqual(self.plugin._last_retry_reason, "direction_unknown")
+        self.assertIsNone(self.plugin._last_error)
+        self.plugin.on_event(Event(DOOR_CLOSED, 2.0,
+                                   {"session_id": "s-retry", "reason": "distance_returned"}))
+        self.wait_phase("ended")
+        self.assertEqual(self.plugin._last_ended["status"], "DONE")
+
+    def test_observe_retry_exhausted_skips_without_error(self):
+        self.plugin.observe_mode = "video"
+        self.plugin.observe_max_attempts = 3
+        self.plugin.observe_retry_interval_s = 0.01
+        self.plugin.startup()
+        self.plugin._capture_video = lambda work_dir: "VklERU8="
+        self.ws.ended_written = []
+        self.ws.observe_retry_reasons = ["no_food"] * 10
+        self.install_fake_aplay()
+        self.plugin.on_event(Event(SESSION_STARTED, 1.0,
+                                   {"session_id": "s-skip", "work_dir": str(self.work)}))
+        self.wait_phase("skipped")
+        observes = [op[1] for op in self.ws.sent
+                    if op[0] == "json" and op[1].get("type") == "observe"]
+        self.assertEqual(len(observes), 3)
+        self.assertEqual(self.plugin._observe_attempts, 3)
+        self.assertEqual(self.plugin._last_retry_reason, "no_food")
+        self.assertIsNone(self.plugin._last_error)
+        types = [op[1].get("type") for op in self.ws.sent if op[0] == "json"]
+        self.assertNotIn("audio_end", types)
+        self.assertFalse(any(op[0] == "binary" for op in self.ws.sent))
+        self.plugin.on_event(Event(DOOR_CLOSED, 2.0,
+                                   {"session_id": "s-skip", "reason": "distance_returned"}))
+        self.wait_phase("ended")
+        self.assertEqual(self.plugin._last_ended["status"], "DONE")
+        self.assertEqual(self.plugin._last_ended["written"], [])
 
     def test_answer_vad_stops_after_silence(self):
         self.plugin.answer_vad_enabled = True

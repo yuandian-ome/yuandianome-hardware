@@ -70,6 +70,8 @@ class CloudVisionPlugin(Plugin):
             raise ValueError("cloud_vision observe_mode must be 'video' or 'frames'")
         self.video_clip_s = max(0.5, float(s.get("video_clip_s", 2.0)))
         self.video_timeout_s = max(1.0, float(s.get("video_timeout_s", 25.0)))
+        self.observe_max_attempts = max(1, int(s.get("observe_max_attempts", 4)))
+        self.observe_retry_interval_s = max(0.0, float(s.get("observe_retry_interval_s", 0.5)))
         self.frame_fps = max(1, int(s.get("frame_fps", 4)))
         self.frame_width = max(160, int(s.get("frame_width", 640)))
         self.frame_timeout_s = max(1.0, float(s.get("frame_timeout_s", 25.0)))
@@ -106,6 +108,8 @@ class CloudVisionPlugin(Plugin):
         self._mic_rate = 16000
         self._mic_channels = 2
         self._ready_started = False
+        self._observe_attempts = 0
+        self._last_retry_reason: str | None = None
 
     # ------------------------------------------------------------------
     # Plugin lifecycle
@@ -183,6 +187,8 @@ class CloudVisionPlugin(Plugin):
             self._last_question = None
             self._last_candidate = None
             self._last_ended = None
+            self._observe_attempts = 0
+            self._last_retry_reason = None
             self._end_reason = "door_closed"
             self._phase = "starting"
             self._thread = threading.Thread(target=self._run_session, args=(self._session_id, self._work_dir),
@@ -266,6 +272,7 @@ class CloudVisionPlugin(Plugin):
                     raise CloudVisionError("video clip capture did not complete")
                 log.info("cloud_vision: timing capture_done=%.2fs (parallel) total=%.2fs",
                          float(capture_result.get("elapsed", 0.0)), time.monotonic() - t_session)
+                self._observe_attempts = 1
                 self._set_phase("observing")
                 payload = {"type": "observe", "video": video_b64}
                 hint = self._action_hint()
@@ -278,6 +285,7 @@ class CloudVisionPlugin(Plugin):
                          time.monotonic() - t0, time.monotonic() - t_session)
             else:
                 frames = self._capture_frames(work_dir)
+                self._observe_attempts = 1
                 self._set_phase("observing")
                 payload = {"type": "observe", "frames": frames}
                 hint = self._action_hint()
@@ -289,7 +297,8 @@ class CloudVisionPlugin(Plugin):
                 log.info("cloud_vision: timing observe_sent=%.2fs total=%.2fs",
                          time.monotonic() - t0, time.monotonic() - t_session)
             self._converse(ws, work_dir)
-            self._set_phase("outcome_done")
+            if self._phase != "skipped":
+                self._set_phase("outcome_done")
 
             self._wait_for_door_and_end(ws)
         except Exception as exc:  # noqa: BLE001
@@ -544,6 +553,37 @@ class CloudVisionPlugin(Plugin):
                     self._set_phase("question")
                     self._write_status()
                     continue
+                if t == "observe_retry":
+                    reason = str(msg.get("reason") or "unknown")
+                    self._last_retry_reason = reason
+                    log.warning("cloud_vision: observe retry requested (reason=%s, attempt=%d/%d)",
+                                reason, self._observe_attempts, self.observe_max_attempts)
+                    if self._door_closed.is_set() or self._stop.is_set():
+                        return
+                    if self._observe_attempts >= self.observe_max_attempts:
+                        self._set_phase("skipped")
+                        log.warning("cloud_vision: observe retries exhausted (%d attempts, last=%s); "
+                                    "ending without recording",
+                                    self._observe_attempts, reason)
+                        return
+                    self._set_phase("retrying")
+                    if self.observe_retry_interval_s:
+                        if self._door_closed.wait(self.observe_retry_interval_s):
+                            return
+                    if self._stop.is_set():
+                        return
+                    self._observe_attempts += 1
+                    self._set_phase("capturing")
+                    payload = self._capture_observe_payload(work_dir)
+                    if self._door_closed.is_set() or self._stop.is_set():
+                        log.info("cloud_vision: door closed during observe retry; skipping send")
+                        return
+                    self._set_phase("observing")
+                    ws.send_json(payload)
+                    log.info("cloud_vision: retry observe sent (attempt %d/%d reason=%s)",
+                             self._observe_attempts, self.observe_max_attempts, reason)
+                    deadline = time.monotonic() + self.turn_timeout_s
+                    continue
                 if t == "answer_ack":
                     self._last_candidate = msg
                     self._write_status()
@@ -572,6 +612,20 @@ class CloudVisionPlugin(Plugin):
                     aplay_proc.kill()
                 except Exception:
                     pass
+
+    def _capture_observe_payload(self, work_dir: Path) -> dict:
+        if self.observe_mode == "video":
+            video_b64 = self._capture_video(work_dir)
+            if not video_b64:
+                raise CloudVisionError("video clip capture did not complete")
+            payload = {"type": "observe", "video": video_b64}
+        else:
+            payload = {"type": "observe", "frames": self._capture_frames(work_dir)}
+        hint = self._action_hint()
+        if hint:
+            payload["actionHint"] = hint
+            log.info("cloud_vision: sending observe with actionHint=%s", hint)
+        return payload
 
     def _wait_for_door_and_end(self, ws) -> None:
         last_ping = time.monotonic()
@@ -868,6 +922,8 @@ class CloudVisionPlugin(Plugin):
                 "last_candidate": self._last_candidate,
                 "last_ended": self._last_ended,
                 "last_error": self._last_error,
+                "observe_attempts": self._observe_attempts,
+                "last_retry_reason": self._last_retry_reason,
                 "updated_epoch": time.time(),
             }
             self.status_path.parent.mkdir(parents=True, exist_ok=True)
