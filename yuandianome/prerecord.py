@@ -161,7 +161,7 @@ class RollingCameraRecorder:
                         by_name[p.name] = p
             except OSError:
                 pass
-        for p in self._session_spool:
+        for p in getattr(self, "_session_spool", []):
             if self._seg_number(p) >= 0:
                 by_name[p.name] = p
         ring_files = self._segments()
@@ -172,7 +172,7 @@ class RollingCameraRecorder:
 
     def last_complete_segment_name(self) -> str | None:
         with self._lock:
-            if self._closed or not self._started or self._fallback_active:
+            if self._closed or not getattr(self, "_started", True) or self._fallback_active:
                 return None
             files = self._all_complete_segments_locked()
             return files[-1].name if files else None
@@ -187,7 +187,7 @@ class RollingCameraRecorder:
         """
         wanted = max(2, int(segments))
         with self._lock:
-            if self._closed or not self._started or self._fallback_active:
+            if self._closed or not getattr(self, "_started", True) or self._fallback_active:
                 return None
             ordered = self._all_complete_segments_locked()
             if after_name is not None:
