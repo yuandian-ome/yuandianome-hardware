@@ -657,14 +657,14 @@ class CloudVisionPlugin(Plugin):
                 if t == "observe_retry":
                     reason = str(msg.get("reason") or "unknown")
                     self._last_retry_reason = reason
-                    log.warning("cloud_vision: observe retry requested (reason=%s, attempt=%d/%d)",
-                                reason, self._observe_attempts, self.observe_max_attempts)
+                    log.info("cloud_vision: observe retry requested (reason=%s, attempt=%d/%d)",
+                             reason, self._observe_attempts, self.observe_max_attempts)
                     if self._door_closed.is_set() or self._stop.is_set():
                         return "door_closed"
                     if self._observe_attempts >= self.observe_max_attempts:
-                        log.warning("cloud_vision: observe retries exhausted (%d attempts, last=%s); "
-                                    "will keep monitoring while door stays open",
-                                    self._observe_attempts, reason)
+                        log.info("cloud_vision: observe retries exhausted (%d attempts, last=%s); "
+                                 "will keep monitoring while door stays open",
+                                 self._observe_attempts, reason)
                         return "exhausted"
                     if not continuous:
                         self._set_phase("retrying")
