@@ -43,7 +43,7 @@ LOST_CONNECTION_TIMEOUT_S = 90.0
 DNS_WATCHDOG_S = 10.0
 POWER_SAVE_CHECK_S = 60.0
 GATEWAY_CHECK_S = 15.0
-GATEWAY_FAIL_THRESHOLD = 2
+GATEWAY_FAIL_THRESHOLD = 3
 RESOLV_CONF = Path("/etc/resolv.conf")
 
 HOSTAPD = shutil.which("hostapd") or "/usr/bin/hostapd"
@@ -648,7 +648,10 @@ class WifiProvisioner:
         return m.group(1) if m else None
 
     def _gateway_reachable(self, gateway: str) -> bool:
-        cp = _run(["ping", "-c", "1", "-W", "2", "-I", self.interface, gateway], timeout=4.0)
+        # Require two echo replies and allow a longer timeout: during active
+        # uploads the router can delay ICMP briefly, and a single missed ping
+        # used to trigger an unnecessary wpa reassociate (dropping ADB/WiFi).
+        cp = _run(["ping", "-c", "2", "-W", "2", "-I", self.interface, gateway], timeout=6.0)
         return cp.returncode == 0
 
     def _station_connect(self, config_path: Path) -> bool:

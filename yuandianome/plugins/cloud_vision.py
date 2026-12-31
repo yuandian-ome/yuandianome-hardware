@@ -35,6 +35,7 @@ from ..events import (
     DOOR_CLOSED, SESSION_FAILED, SESSION_STARTED, Event,
 )
 from ..identity import read_board_serial
+from ..prerecord import RollingCameraRecorder
 from ..ws_client import WebSocketClient, WebSocketClosed, WebSocketTimeout
 from .base import Plugin
 
@@ -44,6 +45,19 @@ _PCM_CHUNK = 1920  # 60 ms @ 16 kHz mono PCM16
 
 class CloudVisionError(RuntimeError):
     pass
+
+
+class _NullCameraFallback:
+    """Fallback placeholder required by RollingCameraRecorder construction."""
+
+    def start(self, work_dir) -> None:
+        raise CloudVisionError("vision ring fallback is not used")
+
+    def stop(self):
+        return None
+
+    def abort(self) -> None:
+        pass
 
 
 class CloudVisionPlugin(Plugin):
@@ -115,6 +129,7 @@ class CloudVisionPlugin(Plugin):
         self._continuous_observe = False
         self._camera_recorder = None
         self._ring_cursor: str | None = None
+        self._vision_ring = None
 
     # ------------------------------------------------------------------
     # Plugin lifecycle
@@ -149,12 +164,38 @@ class CloudVisionPlugin(Plugin):
         if not self.rtsp_url and cam is not None:
             base = getattr(cam, "base_recorder", None)
             self.rtsp_url = str(getattr(base, "rtsp_url", "") or "")
+        ring_dir = Path(str(self.settings.get("vision_ring_dir", "") or
+                             "/dev/shm/yuandianome-vision-ring"))
+        if (self._vision_ring is None and cam is not None
+                and self.observe_mode == "video" and self.rtsp_url
+                and ring_dir.parent.is_dir()):
+            try:
+                ring = RollingCameraRecorder(
+                    _NullCameraFallback(), ffmpeg=self.ffmpeg,
+                    rtsp_url=self.rtsp_url, transport=self.transport,
+                    pre_roll_s=4.0, segment_s=0.4, ring_dir=str(ring_dir))
+                ring.startup()
+                self._vision_ring = ring
+                self._camera_recorder = ring
+                log.info("cloud_vision: vision ring started rtsp=%s dir=%s",
+                         self.rtsp_url, ring_dir)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("cloud_vision: vision ring start failed: %s", exc)
         log.info("cloud_vision: ready base=%s device_sn=%s rtsp=%s mic=%sHz/%sch",
                  self.base_url, self.device_sn, self.rtsp_url, self._mic_rate, self._mic_channels)
         self._write_status()
 
     def shutdown(self) -> None:
         self._stop.set()
+        ring = self._vision_ring
+        self._vision_ring = None
+        if ring is not None:
+            try:
+                close = getattr(ring, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
         ws = self._ws
         if ws is not None:
             try:

@@ -7,8 +7,9 @@ session.started
   → POST /app-api/ome/vision/start (deviceSn + requestId，服务端返回 sessionNo)
   → WSS /app-api/ome/vision/voice?sessionNo=...
   → hello / ready
-  → 优先从常驻预录 ring buffer 直接拼最近 3 秒 H.265 MPEG-TS（无 ffmpeg 启动延迟、连续无空档），
-    不可用时回退 ffmpeg 从 RTSP 截 3 秒 → observe {video: base64}
+  → 优先从云视觉专用子码流 ring buffer（/dev/shm/yuandianome-vision-ring）连续拼 3 秒
+    H.265 MPEG-TS（无 ffmpeg 启动延迟、连续无空档、上传码率低），不可用时回退 ffmpeg 从 RTSP 截 3 秒
+    → observe {video: base64}
   → 服务器 FFmpeg 抽 5 帧（板端不解码）
   → 若方向不清/没看到物品：服务端返回 observe_retry（软结果，不算失败），
     门仍开着时板端自动重拍并重发 observe，最多 observe_max_attempts 次；
@@ -62,6 +63,7 @@ door.closed
 |---|---:|---|
 | `observe_mode` | `video` | `video`：传短 clip；`frames`：兼容旧板端 5 帧上传 |
 | `video_clip_s` | `3.0` | 板端 stream-copy 多长的 H.265 视频（不重编码） |
+| `vision_ring_dir` | `/dev/shm/yuandianome-vision-ring` | 云视觉子码流预录分段目录（ring buffer） |
 | `video_timeout_s` | `25` | 截短 clip 的超时 |
 | `observe_max_attempts` | `4` | 每一轮观察最多发送几次 observe（含首次；重试耗尽后继续下一轮监控） |
 | `observe_retry_interval_s` | `0.5` | 收到 observe_retry 后重拍前的等待秒数（门关会立即中断） |
